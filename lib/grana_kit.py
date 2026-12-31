@@ -1,0 +1,549 @@
+"""What Grana Bot offers to every app: `import grana_kit`. Contract in docs/apps-format.md.
+
+post(route, body)   raw call to the router, as this machine
+account(name, ...)  read the person's Grana Smart account
+say(text, ...)      message in the chat, with an optional card; notify=True reaches the person
+app(__file__)       this app: its id, folders, answers, what its pages saved, and say() already signed. It also registers the
+                    plugin: @app.tool, @app.service, app.follow, and `register = app.register`
+AppError            a refusal the person can read: raise it anywhere in a tool or service
+keep_awake()        one heartbeat: the machine stays up for 1 min
+login_browser()     a browser of ours where the person signs in to a site
+person_browser()    the person's own Chrome, connected with the extension
+Follow              something to watch until it ends (a ride, a delivery): survives restarts, never runs twice
+in_gateway()        True in the process that stays up; other processes load plugins too, and exit soon
+Store, write_private  small private JSON files in app-data/<id>/
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import inspect
+import json
+import logging
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOME = os.environ.get("HERMES_HOME", "/data/home")
+ROUTER = os.environ.get("ROUTER_PUB", "https://in.bot.grana.capital").rstrip("/")
+TOKEN_FILE = os.environ.get("GRANA_MAQUINA_TOKEN_FILE", "/grana/maquina_token")
+
+
+def post(route: str, body: dict, timeout: int = 60) -> tuple[int, dict]:
+    with open(TOKEN_FILE) as f:
+        tok = f.read().strip()
+    req = urllib.request.Request(f"{ROUTER}/m/{route}", method="POST", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+
+
+def account(name: str, params: dict | None = None) -> dict:
+    """Read the person's Grana Smart account: account("grana.transacoes", {...}). Same names and format as GB.dados on a page."""
+    st, r = post("conta", {"nome": name, "params": params or {}})
+    if st != 200:
+        raise RuntimeError(r.get("erro") or f"conta {st}")
+    return r["dados"]
+
+
+def _turn() -> str:
+    """Chat being answered right now by whoever called us; "" outside a turn of the app's chat (thread, routine, WhatsApp)."""
+    try:
+        from gateway.session_context import get_session_env
+    except ImportError:
+        return ""
+    return get_session_env("HERMES_SESSION_CHAT_ID") if get_session_env("HERMES_SESSION_PLATFORM") == "grana_web" else ""
+
+
+def say(text: str, *, card: dict | None = None, cid: str = "", notify: bool = False, app: str = "") -> dict:
+    """Post a message to the chat, with an optional card. notify=True also reaches the person outside the
+    chat, on the channel they chose; the app does not pick it. Returns {id} and, with notify=True, {notified}: "sent", "held" (they
+    got a button that opens the message), "failed", or "chat" (they want it only in the app)."""
+    body = {"texto": text, "cid": cid, "turno": _turn(), "notify": notify, **({"card": card} if card else {}), **({"app": app} if app else {})}
+    for _ in range(4):
+        st, r = post("conversa", body)
+        if st == 200:
+            return r
+        if st != 409:            # 409: the chat is busy answering
+            break
+        time.sleep(5)
+    raise RuntimeError(f"conversa {st}")
+
+
+class AppError(Exception):
+    """A refusal. code is for the log and the bot, message for the person, extra for the bot.
+    From a tool or a service it leaves as {"error": {"code", "message", **extra}}, the only shape pages have to know."""
+
+    def __init__(self, code: str, message: str, **extra):
+        super().__init__(code)
+        self.code, self.message, self.extra = code, message, extra
+
+    def view(self) -> dict:
+        return {**self.extra, "code": self.code, "message": self.message}
+
+
+_JSON = {int: "integer", float: "number", bool: "boolean"}
+
+
+def _inputs(fn) -> dict:
+    return {k: p for k, p in inspect.signature(fn).parameters.items() if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+
+
+def _kind(p):
+    """int, float, bool or str. The annotation may be text, with `from __future__ import annotations`."""
+    return {"int": int, "float": float, "bool": bool}.get(getattr(p.annotation, "__name__", p.annotation), str)
+
+
+def _call(fn, given) -> dict:
+    """Calls fn with the inputs it declares, by name. Models send "" or null for what they do not know: that is the default."""
+    given, use = given if isinstance(given, dict) else {}, {}
+    for k, p in _inputs(fn).items():
+        v, kind = given.get(k), _kind(p)
+        if v is None or v == "":
+            if p.default is p.empty:
+                raise AppError("missing", f"Faltou informar: {k}.", field=k)
+            continue
+        if kind is bool and isinstance(v, str):
+            v = {"true": True, "false": False}.get(v.strip().lower(), v)
+        elif kind in (int, float) and isinstance(v, str):
+            with contextlib.suppress(ValueError):
+                v = kind(v.strip())
+        elif kind is float and type(v) is int:
+            v = float(v)
+        if kind in _JSON and type(v) is not kind:
+            raise AppError("invalid", f"Valor inválido em {k}.", field=k)
+        use[k] = v
+    if any(p.kind is p.VAR_KEYWORD for p in inspect.signature(fn).parameters.values()):
+        use = {**given, **use}
+    return fn(**use)
+
+
+class App:
+    """The app a file belongs to. Nothing in the app repeats its own id: copying an app and renaming it is enough."""
+
+    def __init__(self, file):
+        here = Path(file).resolve()
+        self.root = next((p for p in here.parents if (p / "plugin.yaml").is_file()), here.parent)
+        self.id = self._id()
+        self.data = Path(HOME) / "app-data" / self.id              # private files
+        self.shared = Path(HOME) / "exportar" / "apps" / self.id   # what the page reads with GB.dados('arquivo', ...)
+        self.tools, self.services, self._start = {}, {}, []
+        self._logger = logging.getLogger(f"grana_app.{self.id}")
+
+    # -- the plugin: what the bot and the pages can call. In __init__.py: `register = app.register` ----------
+    def tool(self, name: str, description: str, /, *, emoji: str = "", rules: bool = False, **inputs):
+        """A tool of the bot. inputs: {argument: what to put in it}. An argument without a default is required, and its annotation
+        (int, float, bool) is its type; the rest is text. rules=True adds the text of the app's skills to the answer: use it in the
+        tool the bot calls first, because the model may never open the skill."""
+        def add(fn):
+            args = _inputs(fn)
+            if set(args) != set(inputs):
+                raise TypeError(f"{name}: describe every argument, and only them: {sorted(set(args) ^ set(inputs))}")
+            if name in self.tools:
+                raise TypeError(f"{name}: two tools with this name")
+            need = [k for k, p in args.items() if p.default is p.empty]
+            self.tools[name] = {"fn": fn, "emoji": emoji, "rules": rules, "schema": {"name": name, "description": description, "parameters": {
+                "type": "object", "properties": {k: {"type": _JSON.get(_kind(args[k]), "string"), "description": d} for k, d in inputs.items()},
+                **({"required": need} if need else {})}}}
+            return fn
+        return add
+
+    def service(self, name: str, /):
+        """What a page calls with GB.servico or GB.acao (declare it in app.json), or a hook of the system (grana.card, grana.account...)."""
+        def add(fn):
+            if name in self.services:
+                raise TypeError(f"{name}: two services with this name")
+            self.services[name] = fn
+            return fn
+        return add
+
+    def follow(self, file: str, step, **options) -> "Follow":
+        """A Follow kept in app-data, with notices signed by the app. It resumes by itself when the engine restarts."""
+        f = Follow(self.data / file, step, **{"say": self.say, "log": self.log, **options})
+        self.on_start(f.resume)
+        return f
+
+    def on_start(self, fn):
+        """Runs once, only in the process that stays up. Other processes load plugins too, and exit soon."""
+        self._start.append(fn)
+        return fn
+
+    def log(self, **what) -> None:
+        self._logger.info("%s", json.dumps(what, ensure_ascii=False, default=str))
+
+    def skills(self) -> list[dict]:
+        """[{name, description, text, path}] of skills/*/SKILL.md."""
+        out = []
+        for p in sorted((self.root / "skills").glob("*/SKILL.md")):
+            m = re.match(r"---\n(.*?)\n---\n?(.*)", p.read_text("utf-8"), re.S)
+            d = re.search(r"(?m)^description:[ \t]*(.+)$", m[1]) if m else None
+            if not d:
+                raise ValueError(f"skills/{p.parent.name}/SKILL.md: description")
+            out.append({"name": p.parent.name, "description": d[1].strip().strip("\"'"), "text": m[2].strip(), "path": p})
+        return out
+
+    def run(self, fn, given=None):
+        """fn with the given inputs; an AppError becomes the answer. Any other error goes up: it is a defect, not a refusal."""
+        try:
+            return _call(fn, given)
+        except AppError as e:
+            self.log(event="app_refused", code=e.code)
+            return {"error": e.view()}
+
+    def _answer(self, tool: dict, given) -> str:
+        r = self.run(tool["fn"], given)
+        if tool["rules"]:
+            r = {**(r if isinstance(r, dict) else {"result": r}), "rules": "\n\n".join(x["text"] for x in self.skills())}
+        return json.dumps(r, ensure_ascii=False)      # the engine takes text only
+
+    def register(self, ctx) -> None:
+        for name, fn in self.services.items():
+            ctx.register_rpc(name, lambda params, _fn=fn, **kw: self.run(_fn, params))
+        for x in self.skills():
+            ctx.register_skill(x["name"], x["path"], x["description"])
+        for name, x in self.tools.items():
+            ctx.register_tool(name=name, toolset=self.id, schema=x["schema"], emoji=x["emoji"],
+                              handler=lambda given, _x=x, **kw: self._answer(_x, given))
+        if in_gateway():
+            for fn in self._start:
+                fn()
+
+    def _id(self) -> str:
+        try:
+            reg = json.loads(Path(HOME, ".apps.json").read_text("utf-8"))
+            for aid, i in reg.items():
+                if (i.get("plugin") or f"app-{aid}") == self.root.name:
+                    return aid
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:   # outside a machine (tests)
+            aid = json.loads((self.root / "grana_app" / "app.json").read_text("utf-8")).get("id")
+        except (OSError, ValueError, AttributeError):
+            aid = ""
+        return aid or self.root.name.removeprefix("app-")
+
+    def config(self) -> dict:
+        """The answers the person gave in the app's settings, as they are now."""
+        try:
+            return json.loads((self.data / "config.json").read_text("utf-8"))
+        except FileNotFoundError:
+            return {}
+
+    def secret(self, key: str) -> str:
+        """An answer of type secret; "" if there is none. Read now: a changed key works without a restart."""
+        name = re.sub(r"[^A-Z0-9]+", "_", f"{self.root.name}_{key}".upper()).strip("_")
+        try:
+            lines = Path(HOME, ".env").read_text("utf-8").splitlines()
+        except FileNotFoundError:
+            return ""
+        v = next((ln.split("=", 1)[1] for ln in lines if ln.startswith(name + "=")), "")
+        return re.sub(r"\\(.)", r"\1", v[1:-1]) if v[:1] == '"' else v
+
+    def saved(self) -> dict:
+        """What the app's pages saved with GB.guardar(key, value)."""
+        st, r = post("apps", {"guardado": self.id})
+        if st != 200:
+            raise RuntimeError(f"saved {st}")
+        out = {}
+        for k, v in r["dados"].items():
+            try:
+                out[k] = json.loads(v)
+            except ValueError:   # written with localStorage, plain text
+                out[k] = v
+        return out
+
+    def say(self, text: str, *, card: dict | None = None, cid: str = "", notify: bool = False) -> dict:
+        return say(text, card={**card, "app": self.id} if card else None, cid=cid, notify=notify, app=self.id)
+
+
+def app(file) -> App:
+    return App(file)
+
+
+def keep_awake() -> None:
+    """One heartbeat: keeps the machine up for 1 min. Repeat it for longer."""
+    with open(f"{HOME}/.keep-awake", "a"):
+        pass
+    os.utime(f"{HOME}/.keep-awake")
+
+
+class BrowserError(RuntimeError):
+    """The person's Chrome did not answer, or refused. The message can be shown to them."""
+
+
+class LoginBrowser:
+    """A browser of ours, opened only for the person to sign in to a site: not recorded, and the session is not kept there."""
+
+    def create(self, user, mode="login"):
+        return post("navegador", {"acao": "criar", "modo": mode}, 100)
+
+    def close(self, user, sid):
+        return post("navegador", {"acao": "soltar", "id": sid}, 30)
+
+
+class PersonBrowser:
+    """The person's own Chrome, connected with the extension. Raises BrowserError."""
+
+    def __init__(self):
+        self._sid, self._n = "", 0
+        self._url = os.environ.get("GRANA_HUB_MCP") or ROUTER + "/browser/mcp"
+        self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "grana_kit", "version": "1"}})
+        self._rpc("notifications/initialized", None)
+
+    @staticmethod
+    def _key() -> str:
+        """Derived from the machine token, because routines do not get the environment."""
+        if k := os.environ.get("GRANA_BROWSER_KEY"):
+            return k
+        t = Path(TOKEN_FILE).read_text().strip()
+        return f"gbb-{t[4:-49]}-" + hmac.new(t.encode(), b"browser-mcp", hashlib.sha256).hexdigest()[:48]
+
+    def _rpc(self, method, params):
+        self._n += 1
+        body = {"jsonrpc": "2.0", "method": method, **({} if params is None else {"id": self._n, "params": params})}
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+             "Authorization": "Bearer " + self._key(), **({"Mcp-Session-Id": self._sid} if self._sid else {})}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(self._url, json.dumps(body).encode(), h), timeout=90) as r:
+                self._sid = r.headers.get("Mcp-Session-Id") or self._sid
+                text = r.read().decode("utf-8", "replace")
+        except OSError as e:
+            raise BrowserError(f"navegador: {type(e).__name__}") from e
+        for part in [ln[5:] for ln in text.splitlines() if ln.startswith("data:")] or [text]:
+            try:
+                d = json.loads(part)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and d.get("id") == self._n:
+                if d.get("error"):
+                    raise BrowserError("navegador recusou o pedido")
+                return d.get("result") or {}
+        return {}
+
+    def run(self, *commands) -> tuple[bool, str]:
+        """(worked, output). With no Chrome connected, the output says to use conectar_navegador."""
+        r = self._rpc("tools/call", {"name": "browser", "arguments": {"commands": "\n".join(commands)}})
+        t = "\n".join(c.get("text", "") for c in r.get("content") or [])
+        return not r.get("isError") and "✗ step" not in t, t
+
+    def js(self, code: str) -> str:
+        """Runs a function in the tab and returns its whole text (base64, so the output format does not matter)."""
+        f = "async () => { const v = await (" + " ".join(x.strip() for x in code.splitlines()) + ")(); "
+        f += "const b = new TextEncoder().encode(String(v)); let s = ''; for (const x of b) s += String.fromCharCode(x); "
+        f += "return 'GS[' + btoa(s) + ']GS'; }"
+        ok, t = self.run('eval "' + f.replace('"', '\\"') + '" --max all')
+        m = re.search(r"GS\[([A-Za-z0-9+/=]*)\]GS", t)
+        if not ok or not m:
+            raise BrowserError("a aba não respondeu")
+        return base64.b64decode(m[1]).decode("utf-8", "replace")
+
+
+def login_browser() -> LoginBrowser:
+    return LoginBrowser()
+
+
+def person_browser() -> PersonBrowser:
+    return PersonBrowser()
+
+
+def write_private(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")   # two writers at once: each has its own
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+class Store:
+    """A dict on disk. update() is atomic; a broken file raises instead of looking empty (it may hold the 24 h cap)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    @contextlib.contextmanager
+    def _lock(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(self.path.with_name(self.path.name + ".lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def read(self) -> dict:
+        try:
+            d = json.loads(self.path.read_text("utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(d, dict):
+            raise ValueError(self.path.name)
+        return d
+
+    def update(self, fn):
+        """fn changes the dict in place; its return value is returned."""
+        with self._lock():
+            d = self.read()
+            r = fn(d)
+            write_private(self.path, json.dumps(d, ensure_ascii=False).encode())
+            return r
+
+    def pop(self, key):
+        return self.update(lambda d: d.pop(key, None))
+
+    def put(self, key, value) -> None:
+        self.update(lambda d: d.__setitem__(key, value))
+
+    def clear(self) -> None:
+        with self._lock():
+            self.path.unlink(missing_ok=True)
+
+
+def in_gateway() -> bool:
+    return "gateway" in " ".join(sys.argv[:2])
+
+
+class Follow:
+    """Watches things until they end. In register(): `if grana_kit.in_gateway(): FOLLOW.resume()`.
+
+    step(job, say) looks once and returns the seconds until the next look, or None when it is over. `job` is a dict kept on disk:
+    what step changes is saved. say(text) queues a notice, saved together with those changes and sent in order; what fails to send
+    is tried again. An error in step is logged and step runs again. The machine stays up while there is a job.
+    One thread per job: a new copy of the plugin takes the jobs over, and the old one leaves without saving or sending."""
+
+    RETRY, SEND_FOR, BEAT = 60, 600, 20
+
+    def __init__(self, path: Path, step, *, limit: float = 6 * 3600, log=None, say=None):
+        self.store, self.step, self.limit, self.log = Store(path), step, limit, log or (lambda **k: None)
+        self.say = say or globals()["say"]     # APP.say signs the notices with the app
+        self._changed = threading.Condition()
+
+    def start(self, key: str, **job) -> bool:
+        """False if this key is already being watched. The notices go to the chat being answered now, or to `cid`."""
+        new = {"cid": _turn(), **job, "started": time.time(), "owner": secrets.token_hex(6), "notices": []}
+        if not self.store.update(lambda d: d.setdefault(key, new) is new):
+            return False
+        self._run(key, new["owner"])
+        return True
+
+    def stop(self, key: str) -> bool:
+        gone = self.store.pop(key) is not None
+        self.wake()
+        return gone
+
+    def update(self, key: str, **fields) -> bool:
+        ok = self.store.update(lambda d: key in d and (d[key].update(fields) or True))
+        self.wake()
+        return ok
+
+    def wake(self) -> None:
+        """Look again now, without waiting for the pause to end."""
+        with self._changed:
+            self._changed.notify_all()
+
+    def jobs(self) -> dict:
+        return {k: j for k, j in self.store.read().items() if not j.get("over")}
+
+    def resume(self) -> int:
+        def take(d):
+            for j in d.values():
+                j["owner"] = secrets.token_hex(6)
+            return {k: j["owner"] for k, j in d.items()}
+        mine = self.store.update(take) if self.store.path.exists() else {}
+        for key, owner in mine.items():
+            self._run(key, owner)
+        return len(mine)
+
+    def _run(self, key: str, owner: str) -> None:
+        threading.Thread(target=self._loop, args=(key, owner), daemon=True, name=f"follow-{key}"[:40]).start()
+
+    def _mine(self, key: str, owner: str) -> dict | None:
+        j = self.store.read().get(key)
+        return j if j and j.get("owner") == owner else None
+
+    def _save(self, key: str, owner: str, fn) -> bool:
+        return self.store.update(lambda d: d.get(key, {}).get("owner") == owner and (fn(d, d[key]) or True))
+
+    def _loop(self, key: str, owner: str) -> None:
+        end = threading.Event()
+
+        def beat():
+            while not end.is_set():
+                with contextlib.suppress(OSError):
+                    keep_awake()
+                end.wait(self.BEAT)
+        threading.Thread(target=beat, daemon=True).start()
+        try:
+            while True:
+                try:
+                    pause = self._look(key, owner)
+                except Exception as e:      # unreadable file, full disk: the job stays where it is
+                    self.log(event="follow_error", key=key, reason=type(e).__name__)
+                    pause = self.RETRY
+                if pause is None:
+                    return
+                with self._changed:
+                    self._changed.wait(max(0.0, pause))
+        finally:
+            end.set()
+
+    def _look(self, key: str, owner: str) -> float | None:
+        job = self._mine(key, owner)
+        if job is None:
+            return None
+        pause = 0.0
+        if not job.get("over"):
+            before, said = json.loads(json.dumps(job)), []
+            try:
+                pause = self.step(job, said.append)
+            except Exception as e:
+                self.log(event="follow_step_error", key=key, reason=type(e).__name__)
+                pause = self.RETRY
+            if pause is not None and time.time() - job["started"] > self.limit:
+                self.log(event="follow_limit", key=key)
+                pause = None
+
+            def fn(d, now):     # only what step changed: the app may have changed the job meanwhile
+                kept = ("owner", "started", "notices", "over")
+                now.update({k: v for k, v in job.items() if k not in kept and before.get(k) != v})
+                for k in before.keys() - job.keys() - set(kept):
+                    now.pop(k, None)
+                now["notices"] = [*now["notices"], *said]
+                if pause is None:
+                    now["over"] = time.time()
+            if not self._save(key, owner, fn):
+                return None
+        sent = self._send(key, owner)
+        job = self._mine(key, owner)
+        if job is None:
+            return None
+        if not job.get("over"):
+            return pause if sent else min(pause, self.RETRY)
+        if sent or time.time() - job["over"] > self.SEND_FOR:
+            self.store.update(lambda d: d.get(key, {}).get("owner") == owner and d.pop(key))
+            return None
+        return self.RETRY
+
+    def _send(self, key: str, owner: str) -> bool:
+        while True:
+            job = self._mine(key, owner)
+            if job is None or not job["notices"]:
+                return True
+            try:
+                self.say(job["notices"][0], cid=job.get("cid") or "", notify=True)
+            except Exception as e:
+                self.log(event="follow_notice_error", key=key, reason=type(e).__name__)
+                return False
+            self._save(key, owner, lambda d, now: now["notices"].pop(0) and None)

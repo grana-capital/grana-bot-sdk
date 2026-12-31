@@ -1,0 +1,28 @@
+{
+ "id": "__ID__",
+ "name": "__NOME__",
+ "category": "Outros",
+ "about": "Duas ou três frases: o que a pessoa faz com o app e um exemplo de pedido na conversa.",
+ "access": [
+  "O que você pedir para guardar. Fica só na máquina do seu Grana Smart."
+ ],
+ "limits": "O que o app não faz.",
+ "pages": [
+  {
+   "file": "__ID__.html",
+   "title": "__NOME__",
+   "name": "__NOME__",
+   "summary": "O que aparece nesta página."
+  }
+ ],
+ "start": {
+  "label": "Guardar um item",
+  "prompt": "Guarda um item no __NOME__: "
+ },
+ "services": [
+  "summary"
+ ],
+ "actions": [
+  "remove"
+ ]
+}

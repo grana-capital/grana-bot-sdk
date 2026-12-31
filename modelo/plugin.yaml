@@ -1,0 +1,8 @@
+name: app-__ID__
+version: 0.1.0
+description: "Uma frase curta: o que este app resolve."
+author: Grana Capital
+kind: standalone
+provides_tools:
+  - __FERRAMENTA___status
+  - __FERRAMENTA___add
