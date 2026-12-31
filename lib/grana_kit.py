@@ -671,6 +671,7 @@ def _check(args: list) -> int:
     import tempfile
     import traceback
     os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="app-check-")      # never the person's data
+    sys.pycache_prefix = os.environ["HERMES_HOME"]      # two edits in the same second and of the same size would run the old bytecode
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.argv = ["check"]
     import grana_kit as kit      # the copy the plugin imports; this file is running as __main__
