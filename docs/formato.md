@@ -101,7 +101,8 @@ sozinho, `app.on_start(f)` roda só no processo que fica de pé e `app.log(...)`
 
 É o mecanismo do próprio Hermes. A função recebe `(params, *, session_id, **kwargs)` e devolve um dict. O nome é livre, e a página só chama os
 que estão em `services` ou `actions`. Os que começam com `grana.` são ganchos do sistema: quem chama é a área logada, nunca a página.
-- `grana.card`: recebe `{id, action}` do toque da pessoa e devolve `{card}`.
+- `grana.card`: recebe `{id, action}` do toque da pessoa e devolve `{card}`. Com `@app.confirm`, o kit já o registra e cuida de prazo, toque
+  duplo e resultado incerto: prefira ele. Não registre os dois.
 - `grana.account`: `{connected, text, opening, session_id}`. `grana.account_connect`: `{session_id}` ou `{error}`. `grana.account_disconnect`.
   - Entrada sem navegador: `grana.account` devolve também `fields` (`[{key, label, type: text | email | tel | code | password, example, max}]`),
     `button` e, se houver passo anterior, `back` (texto do botão de voltar). A tela desenha o formulário e chama `grana.account_connect`

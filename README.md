@@ -55,6 +55,31 @@ register = app.register
 - `AppError(código, mensagem)` é a recusa que a pessoa lê. Chega ao bot e à página como `{"error": {"code", "message"}}`.
 - `rules=True` manda as regras das skills junto da resposta. Use na ferramenta que o bot chama primeiro.
 
+## O que só a pessoa confirma
+
+Gastar, enviar ou cancelar passa por um cartão na conversa. A ferramenta mostra o cartão; só o toque da pessoa roda a função, e uma vez:
+
+```python
+@app.confirm("order", yes="Pedir", no="Não pedir",
+             show=lambda item, cents: {"title": item, "highlight": f"R$ {cents / 100:.2f}"})
+def order(item, cents):
+    now = price(item)
+    if now > cents:
+        raise grana_kit.AskAgain("O preço subiu.", cents=now)      # cartão novo, com o valor novo
+    buy(item)
+    return "Pedido feito."
+
+
+@app.tool("shop_order", "Preparar um pedido. A pessoa confirma no cartão.", item="o que pedir")
+def prepare(item):
+    return order.ask("Confira o pedido.", item=item, cents=price(item))
+```
+
+- O cartão vale 10 minutos (`ttl`). Tocar de novo mostra o mesmo resultado, sem repetir.
+- `AppError`: nada foi feito, e a pessoa lê o motivo. Use só quando tiver certeza.
+- Qualquer outro erro, como falta de resposta: o cartão diz que não sabe se deu certo, e nada se repete.
+- No teste: `app.tap("yes")` toca no último cartão.
+
 ## A página
 
 ```html

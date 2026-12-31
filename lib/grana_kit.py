@@ -6,6 +6,7 @@ say(text, ...)      message in the chat, with an optional card; notify=True reac
 app(__file__)       this app: its id, folders, answers, what its pages saved, and say() already signed. It also registers the
                     plugin: @app.tool, @app.service, app.follow, and `register = app.register`
 AppError            a refusal the person can read: raise it anywhere in a tool or service
+app.confirm         what only the person's tap may do: the card, its deadline, one single run, and "I don't know if it worked"
 keep_awake()        one heartbeat: the machine stays up for 1 min
 login_browser()     a browser of ours where the person signs in to a site
 person_browser()    the person's own Chrome, connected with the extension
@@ -98,6 +99,15 @@ class AppError(Exception):
         return {**self.extra, "code": self.code, "message": self.message}
 
 
+class AskAgain(Exception):
+    """Raised inside a confirmation when what the person read is no longer true, like a price that rose. Nothing was done: a new card
+    asks again, with these fields changed and the notice on top."""
+
+    def __init__(self, notice: str, **changed):
+        super().__init__(notice)
+        self.notice, self.changed = notice, changed
+
+
 _JSON = {int: "integer", float: "number", bool: "boolean"}
 
 
@@ -135,6 +145,83 @@ def _call(fn, given, blank=False) -> dict:
     return fn(**use)
 
 
+class Confirm:
+    """Made by @app.confirm. ask() posts the card; the function runs only when the person taps, and once."""
+
+    KEEP = 24 * 3600      # a decided card answers the same for a day
+    SENT = "Este pedido já foi enviado, e ainda não sei o resultado. Confira antes de pedir de novo."
+    UNSURE = "Não sei se deu certo. Confira antes de pedir de novo."
+
+    def __init__(self, app, name, fn, show, yes, no, declined, ttl):
+        self.app, self.name, self.fn, self.show, self.yes, self.no, self.declined, self.ttl = app, name, fn, show, yes, no, declined, ttl
+
+    def ask(self, text: str, **data) -> dict:
+        """Posts the card and returns what the tool may tell the bot. `data` (JSON) goes to show() and to the function, by name."""
+        pid, card = self._new(data)
+        try:
+            cid = str(self.app.say(text, card=card).get("id") or "")
+        except Exception:
+            self.app.asked.pop(pid)
+            raise
+        self.app.asked.update(lambda d: d[pid].update(cid=cid) if pid in d else None)
+        return {"asked": True, "expires_s": self.ttl, "notice": "Nada foi feito ainda. O cartão está na conversa: só o toque da pessoa confirma."}
+
+    def _new(self, data: dict, cid: str = "", notice: str = "") -> tuple[str, dict]:
+        pid, now = secrets.token_urlsafe(12), time.time()
+        item = {"name": self.name, "data": data, "cid": cid, "notice": notice, "created": now}
+        card = self._card(pid, item)          # before saving: a defect in show() leaves nothing behind
+
+        def fn(d):
+            for k in [k for k, v in d.items() if now - v["created"] > self.KEEP]:
+                del d[k]
+            d[pid] = item
+        self.app.asked.update(fn)
+        return pid, card
+
+    @staticmethod
+    def _with(fn, item: dict):
+        have, args = {**item["data"], "cid": item["cid"]}, inspect.signature(fn).parameters
+        return fn(**(have if any(p.kind is p.VAR_KEYWORD for p in args.values()) else {k: v for k, v in have.items() if k in args}))
+
+    def _card(self, pid: str, item: dict, state: str = "", result: str = "") -> dict:
+        c = self._with(self.show, item)
+        return {**c, "id": pid, "notice": " ".join(x for x in (item["notice"], c.get("notice")) if x), "expires": int(item["created"]) + self.ttl,
+                "buttons": [{"action": "yes", "label": self.yes, "primary": True}, {"action": "no", "label": self.no, "primary": False}],
+                "state": state, "result": result}
+
+    def _tap(self, pid: str, item: dict, action: str) -> dict:
+        if time.time() - item["created"] > self.ttl:
+            return self._card(pid, item, result="Este cartão venceu, e nada foi feito. Peça de novo.")
+        if action not in ("yes", "no"):
+            return self._card(pid, item)
+        sent = self._card(pid, item, "error", self.SENT)
+
+        def take(d):       # atomic, also between two copies of the plugin. If the machine stops now, the card already says "check first"
+            if pid not in d or "card" in d[pid] or "next" in d[pid]:
+                return False
+            d[pid] = {"name": self.name, "created": item["created"], "card": sent if action == "yes" else self._card(pid, item, result=self.declined)}
+            return True
+        if not self.app.asked.update(take):
+            return self.app._tapped(pid, action)
+        if action == "no":
+            return self.app.asked.read()[pid]["card"]
+        try:
+            state, text = "ok", str(self._with(self.fn, item) or "Feito.")
+        except AskAgain as e:
+            new, card = self._new({**item["data"], **e.changed}, item["cid"], e.notice)
+            self.app.asked.update(lambda d: (d[pid].pop("card"), d[pid].update(next=new)))
+            return card
+        except AppError as e:
+            state, text = "error", e.message
+            self.app.log(event="app_confirm_refused", name=self.name, code=e.code)
+        except Exception as e:     # it may have gone through: never say it failed, never run it again
+            state, text = "error", self.UNSURE
+            self.app.log(event="app_confirm_unsure", name=self.name, reason=type(e).__name__)
+        card = self._card(pid, item, state, text)
+        self.app.asked.update(lambda d: d[pid].update(card=card) if pid in d else None)
+        return card
+
+
 class App:
     """The app a file belongs to. Nothing in the app repeats its own id: copying an app and renaming it is enough."""
 
@@ -145,6 +232,7 @@ class App:
         self.data = Path(HOME) / "app-data" / self.id              # private files
         self.shared = Path(HOME) / "exportar" / "apps" / self.id   # what the page reads with GB.dados('arquivo', ...)
         self.tools, self.services, self._start = {}, {}, []
+        self.confirms, self.asked = {}, Store(self.data / "confirm.json")
         self._logger = logging.getLogger(f"grana_app.{self.id}")
 
     # -- the plugin: what the bot and the pages can call. In __init__.py: `register = app.register` ----------
@@ -173,6 +261,30 @@ class App:
             self.services[name] = fn
             return fn
         return add
+
+    def confirm(self, name: str, /, *, show, yes: str, no: str = "Agora não", declined: str = "Nada foi feito.", ttl: int = 600):
+        """What spends, sends or cancels, and only the person's tap may do. show(...) returns the card: {title, highlight, rows, note}.
+        Call .ask(text, **data) to post it. The function returns the sentence shown when it worked, and may raise: AppError, nothing
+        was done and here is why; AskAgain, ask again with new values; any other error leaves "I don't know if it worked"."""
+        def add(fn):
+            if name in self.confirms:
+                raise TypeError(f"{name}: two confirmations with this name")
+            if not self.confirms:
+                self.service("grana.card")(lambda id="", action="": {"card": self._tapped(id, action)})
+            self.confirms[name] = Confirm(self, name, fn, show, yes, no, declined, ttl)
+            return self.confirms[name]
+        return add
+
+    def _tapped(self, pid: str, action: str) -> dict:
+        item = self.asked.read().get(pid)
+        while item and "next" in item:      # it was replaced by a card with new values
+            pid = item["next"]
+            item, action = self.asked.read().get(pid), ""
+        if item and "card" in item:
+            return item["card"]
+        if not item or item["name"] not in self.confirms:
+            return {"id": pid, "title": "Cartão vencido", "rows": [], "buttons": [], "result": "Este cartão não vale mais. Confira antes de pedir de novo."}
+        return self.confirms[item["name"]]._tap(pid, item, action)
 
     def follow(self, file: str, step, **options) -> "Follow":
         """A Follow kept in app-data, with notices signed by the app. It resumes by itself when the engine restarts."""

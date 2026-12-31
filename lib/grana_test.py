@@ -4,6 +4,7 @@
     app = grana_test.load(__file__)
     app.tool("bus_lines", text="583")      what the bot gets, already parsed
     app.service("summary")                 what the page gets
+    app.tap("yes")                         the person taps the last card; answers the new card
     app.said                               messages the app sent: [{"text", "card", "cid", "notify"}]
     app.ok("name of the check", condition, extra)
     app.end()                              prints the total; exits with 1 if anything failed
@@ -59,6 +60,10 @@ class Loaded:
 
     def service(self, name, /, **params):
         return json.loads(json.dumps(self.services[name](params, session_id=None)))
+
+    def tap(self, action="yes", id=""):
+        id = id or next(m["card"]["id"] for m in reversed(self.said) if m["card"])
+        return self.service("grana.card", id=id, action=action)["card"]
 
     def ok(self, name, condition, extra=""):
         self.passed += bool(condition)
