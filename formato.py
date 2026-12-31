@@ -103,6 +103,86 @@ def _parecido(nome: str, lista) -> str:
     return f". Seria {perto[0]}?" if perto else ". Os da conta são: " + ", ".join(sorted(lista))
 
 
+# conta de fora (OAuth): o que o app pode pedir ao serviço e o que a pessoa confirma antes. Tipos das linhas da confirmação
+LINHA_TIPOS = {"month": "mes", "year": "ano", "date": "data", "money": "reais", "money0": "reais0", "cpf": "cpf", "text": "texto", "number": "numero"}
+METODOS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+
+
+def _oauth(j, exige) -> dict:
+    """grana_app/oauth.json -> {rotas, toque}, como o servidor usa. Rota de `confirm` só sai com o toque; o que não está no arquivo não sai."""
+    onde = "grana_app/oauth.json: "
+    exige(isinstance(j, dict) and not set(j) - {"read", "free", "confirm"} and all(isinstance(v, list) for v in j.values()),
+          onde + "só tem as listas `read`, `free` e `confirm`")
+
+    def rota(r):
+        exige(isinstance(r, str) and r.startswith("/") and not re.search(r"\.[*+]", r), f"{onde}rota {r!r}: começa com / e não usa .* nem .+")
+        try:
+            re.compile(r)
+        except re.error as e:
+            exige(False, f"{onde}rota {r!r}: {e}")
+        return r
+
+    def campo(c):   # path.<grupo> é o pedaço da rota
+        exige(isinstance(c, str) and c, onde + "linha sem campo")
+        return re.sub(r"(^|{)path\.", r"\1rota.", c)
+
+    def linhas(L, nome, fixas=False):
+        exige(isinstance(L, list), f"{onde}{nome}: `lines` é uma lista de [rótulo, campo, tipo]")
+        out = []
+        for x in L:
+            exige(isinstance(x, list) and len(x) in ((3,) if fixas else (3, 4)) and isinstance(x[0], str) and x[0], f"{onde}{nome}: linha {x!r}")
+            t = x[2]
+            exige(t in LINHA_TIPOS if isinstance(t, str) else isinstance(t, dict) and t and all(isinstance(v, str) and v for v in t.values()),
+                  f"{onde}{nome}: tipo {t!r}. Use {', '.join(LINHA_TIPOS)} ou {{valor: texto}}")
+            out.append([x[0], campo(x[1]), LINHA_TIPOS[t] if isinstance(t, str) else t, *x[3:]])
+        return out
+    rotas, toque = [["GET", rota(r)] for r in j.get("read") or []], []
+    for x in j.get("free") or []:
+        exige(isinstance(x, list) and len(x) == 2 and x[0] in METODOS, f"{onde}`free`: {x!r} não é [método, rota]")
+        rotas.append([x[0], rota(x[1])])
+    for c in j.get("confirm") or []:
+        exige(isinstance(c, dict) and c.get("method") in METODOS, onde + "`confirm`: falta `method`")
+        nome = f"{c['method']} {c.get('path')}"
+        sobra = set(c) - {"method", "path", "when", "title", "text", "button", "lines", "list", "reads", "hidden", "returns"}
+        exige(not sobra, f"{onde}{nome}: não conheço {', '.join(sorted(sobra))}")
+        exige(all(isinstance(c.get(k), str) and c[k] for k in ("title", "text", "button")), f"{onde}{nome}: precisa de `title`, `text` e `button`")
+        exige(isinstance(c.get("when", {}), dict) and all(isinstance(c.get(k, []), list) for k in ("hidden", "returns", "reads")), f"{onde}{nome}: `when`, `hidden`, `returns` ou `reads`")
+        t = {"metodo": c["method"], "rota": rota(c.get("path")), "titulo": c["title"], "texto": c["text"], "botao": c["button"], "linhas": linhas(c.get("lines") or [], nome)}
+        for de, para in (("when", "quando"), ("returns", "devolve")):
+            if de in c:
+                t[para] = c[de]
+        if "hidden" in c:
+            t["oculto"] = [campo(x) for x in c["hidden"]]
+        if "list" in c:
+            li = c["list"]
+            exige(isinstance(li, dict) and all(isinstance(li.get(k), str) for k in ("field", "name", "value")) and li.get("type") in ("money", "money0")
+                  and isinstance(li.get("hidden", []), list), f"{onde}{nome}: `list` precisa de field, name, value e type (money ou money0)")
+            t["lista"] = {"campo": li["field"], "nome": li["name"], "valor": li["value"], "tipo": LINHA_TIPOS[li["type"]],
+                          **({"oculto": li["hidden"]} if "hidden" in li else {}), **({"data": li["date"]} if "date" in li else {})}
+        if "reads" in c:
+            t["consulta"] = []
+            for q in c["reads"]:
+                exige(isinstance(q, dict) and q.get("lines") and isinstance(q.get("path"), str), f"{onde}{nome}: `reads` precisa de path e lines")
+                exige("{" in q["path"] or any(re.fullmatch(r, q["path"]) for r in j.get("read") or []), f"{onde}{nome}: {q['path']} não está em `read`")
+                t["consulta"].append({"rota": campo(q["path"]), "linhas": linhas(q["lines"], nome, True)})
+        rotas.append([t["metodo"], t["rota"]])
+        toque.append(t)
+    exige(rotas, onde + "nenhuma rota")
+    return {"rotas": rotas, "toque": toque}
+
+
+def ler_oauth(pasta: str, aid: str) -> dict:
+    """Só o grana_app/oauth.json de um app. Sem o arquivo, nenhuma rota."""
+    def exige(cond, msg):
+        if not cond:
+            raise ValueError(f"{aid}: {msg}")
+    p = os.path.join(pasta, aid, "grana_app", "oauth.json")
+    if not os.path.isfile(p):
+        return {"rotas": [], "toque": []}
+    with open(p, encoding="utf-8") as f:
+        return _oauth(json.load(f), exige)
+
+
 def carregar(pasta: str, aid: str) -> dict:
     """Lê e valida um app: plugin do Hermes na raiz e grana_app/ opcional. O contrato do app é em inglês; daqui para
     dentro valem os nomes do roteador. Defeito levanta ValueError (o download pega antes de publicar)."""
@@ -179,6 +259,8 @@ def montar(aid: str, arquivos: dict, binarios: dict) -> dict:
     if j.get("account"):
         exige(j["account"].get("title") and j["account"].get("button"), "app.json: `account` precisa de `title` e `button`")
         m["conta"] = {"titulo": j["account"]["title"], "botao": j["account"]["button"]}
+    if "grana_app/oauth.json" in arquivos:
+        m["oauth"] = _oauth(json.loads(arquivos["grana_app/oauth.json"]), exige)
     # bibliotecas Python: quem instala é o Hermes, na máquina; aqui só a assinatura do que foi declarado
     pede = [_campo(y, c) for c in ("python_dependencies", "pip_dependencies")] + [arquivos.get("pyproject.toml", "")]
     m["bibliotecas"] = hashlib.sha256("\n".join(pede).encode()).hexdigest()[:16] if any(x not in ("", "[]") for x in pede) else ""

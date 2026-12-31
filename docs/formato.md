@@ -108,11 +108,39 @@ que estão em `services` ou `actions`. Os que começam com `grana.` são ganchos
     com `{fields: {key: valor}}` ou `{back: true}`; ele devolve `{ok: true}` ou `{error, field?}` (`field` marca o campo errado), e a tela lê `grana.account` de novo para o próximo passo.
     Os valores vão direto ao plugin, sem log, conversa nem banco. O app não os devolve nem os registra.
   - Sessão: em `app-data/<id>/account/`. Essa pasta sai sempre que o app é removido, mesmo se a pessoa mantém os outros dados.
-  - Serviço com tela "Autorizar" (OAuth 2): a credencial é da Grana e fica no servidor, nunca no app. Fale com a Grana antes de começar.
+  - Serviço com tela "Autorizar" (OAuth 2): veja a seção seguinte. O app não registra `grana.account*`.
 - `grana.leave_warning` (com `"leave_warning": true` no `app.json`; não precisa ter conta): `{text}`, o que a pessoa perde se sair agora, ou
   `{}`. A tela lê na hora e mostra antes de remover e de desconectar. Deve sair do disco, sem depender do serviço de fora.
 - Cartão: `{id, title, highlight, rows: [[rótulo, valor]], note, notice, buttons: [{action, label, primary}], expires,
   state: ok | error, result}`.
+
+## Conta por OAuth: `grana_app/oauth.json`
+A credencial e os endereços são da Grana e ficam no servidor: fale com ela antes de começar. O app diz o que pode pedir, e o que a pessoa confirma:
+```json
+{
+ "read": ["/bills", "/bills/[0-9]{1,12}"],
+ "free": [["POST", "/search"]],
+ "confirm": [{
+  "method": "POST", "path": "/pay", "when": {"how": "pix"},
+  "title": "Gerar o Pix?", "text": "O dinheiro só sai quando você pagar.", "button": "Gerar Pix",
+  "lines": [["Mês", "month", "month"], ["Forma", "how", {"pix": "Pix"}]],
+  "reads": [{"path": "/bills", "lines": [["Valor", "months.{month}.total", "money"]]}]
+ }]
+}
+```
+- As rotas são expressões regulares da rota inteira, sem `.*` nem `.+`. O que não está no arquivo não sai.
+- `read`: só GET que não muda nada. `free`: `[método, rota]` que sai sem toque; use só para leitura feita por POST e mudança sem consequência.
+- `confirm`: o que cobra, apaga ou muda a conta, mesmo sendo GET. O pedido fica no servidor até a pessoa tocar, e é enviado uma vez.
+- `lines`: `[rótulo, campo, tipo, texto se faltar?]`. `campo` é o caminho no corpo (`items.0.price`) ou `path.<grupo>`, de `(?P<grupo>...)` na rota.
+  Tipos: `month`, `year`, `date`, `money`, `money0` (aceita zero), `cpf`, `text`, `number` ou `{valor: texto}`. Campo que nenhuma linha mostra recusa o pedido.
+- `reads`: o que o servidor lê no serviço para mostrar, como o valor de uma cobrança. Ele lê de novo no toque; se mudou, nada é enviado.
+  `{campo}` usa um valor do pedido, e `[id={campo}]` escolhe o item de uma lista.
+- `list`: `{field, name, value, type, date?, hidden?}`, uma linha por item do corpo. `hidden`: ids internos que a pessoa não vê.
+- `when`: escolhe a confirmação pelo pedido; `null` é o campo ausente. `returns`: ids da resposta que a página recebe.
+- No plugin: `grana_kit.post("apps_oauth", {app, metodo, rota, corpo?})` devolve `(status, {http, dados})` ou `(status, {code})`, com `not_connected`,
+  `not_allowed`, `needs_confirmation` ou `unreachable`.
+
+Vale o arquivo da versão que a Grana aprovou. Mudar a cópia na máquina não libera rota nem tira confirmação.
 
 ## O que o Grana Bot oferece ao código do app: `import grana_kit`
 Já está na máquina: não copie para o repositório do app. Vale no plugin, em `prepare` e em `routines`.
