@@ -60,6 +60,14 @@ def card(**p):
 
 
 STARTED = []
+app.service("echo")(lambda text: {"text": text})
+
+
+@app.service("offline")
+def offline():
+    raise K.AppError("not_connected", "Conecte a conta.")
+
+
 app.on_start(lambda: STARTED.append(1))
 
 
@@ -92,6 +100,8 @@ ok("defeito não vira recusa", refused(lambda: call("t_save", {"name": "bug", "m
 ok("regras na primeira ferramenta", call("t_status", {}) == {"on": True, "rules": "Regra um."})
 ok("skill com a descrição do arquivo", c.s == [("teste", True, "Use quando: teste.")], c.s)
 ok("serviço com e sem parâmetro", c.r["summary"]({"month": 3}, session_id=None) == {"month": 3} and c.r["summary"]({}) == {"month": 1} and c.r["summary"](None) == {"month": 1})
+ok("vazio da página chega vazio: quem decide é o app", c.r["echo"]({"text": ""}) == {"text": ""} and c.r["echo"]({"text": None})["error"]["code"] == "missing")
+ok("conta não conectada: a página sabe sem ler o código", c.r["offline"]({}) == {"connected": False, "error": {"code": "not_connected", "message": "Conecte a conta."}})
 ok("gancho recebe tudo", c.r["grana.card"]({"id": "a", "action": "yes"}) == {"card": {"id": "a", "action": "yes"}})
 ok("argumento sem descrição é recusado ao carregar", refused(lambda: app.tool("t_x", "x")(lambda a: a)) and refused(lambda: app.tool("t_x", "x", b="b")(lambda: 1)))
 ok("nome repetido é recusado", refused(lambda: app.tool("t_status", "x")(lambda: 1)) and refused(lambda: app.service("summary")(lambda: 1)))

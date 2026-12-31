@@ -87,7 +87,8 @@ def say(text: str, *, card: dict | None = None, cid: str = "", notify: bool = Fa
 
 class AppError(Exception):
     """A refusal. code is for the log and the bot, message for the person, extra for the bot.
-    From a tool or a service it leaves as {"error": {"code", "message", **extra}}, the only shape pages have to know."""
+    From a tool or a service it leaves as {"error": {"code", "message", **extra}}, the only shape pages have to know.
+    The code "not_connected" also adds connected: False, and GB.pagina offers to connect the account."""
 
     def __init__(self, code: str, message: str, **extra):
         super().__init__(code)
@@ -109,12 +110,13 @@ def _kind(p):
     return {"int": int, "float": float, "bool": bool}.get(getattr(p.annotation, "__name__", p.annotation), str)
 
 
-def _call(fn, given) -> dict:
-    """Calls fn with the inputs it declares, by name. Models send "" or null for what they do not know: that is the default."""
+def _call(fn, given, blank=False) -> dict:
+    """Calls fn with the inputs it declares, by name. null is "not given". blank=True: "" too, because models send it for what they do
+    not know. A page sends "" when the person left the field empty, so there it stays "" and the app decides."""
     given, use = given if isinstance(given, dict) else {}, {}
     for k, p in _inputs(fn).items():
         v, kind = given.get(k), _kind(p)
-        if v is None or v == "":
+        if v is None or (blank and v == ""):
             if p.default is p.empty:
                 raise AppError("missing", f"Faltou informar: {k}.", field=k)
             continue
@@ -197,16 +199,16 @@ class App:
             out.append({"name": p.parent.name, "description": d[1].strip().strip("\"'"), "text": m[2].strip(), "path": p})
         return out
 
-    def run(self, fn, given=None):
+    def run(self, fn, given=None, blank=False):
         """fn with the given inputs; an AppError becomes the answer. Any other error goes up: it is a defect, not a refusal."""
         try:
-            return _call(fn, given)
+            return _call(fn, given, blank)
         except AppError as e:
             self.log(event="app_refused", code=e.code)
-            return {"error": e.view()}
+            return {**({"connected": False} if e.code == "not_connected" else {}), "error": e.view()}
 
     def _answer(self, tool: dict, given) -> str:
-        r = self.run(tool["fn"], given)
+        r = self.run(tool["fn"], given, blank=True)
         if tool["rules"]:
             r = {**(r if isinstance(r, dict) else {"result": r}), "rules": "\n\n".join(x["text"] for x in self.skills())}
         return json.dumps(r, ensure_ascii=False)      # the engine takes text only
