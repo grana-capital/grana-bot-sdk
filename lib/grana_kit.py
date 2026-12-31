@@ -244,6 +244,8 @@ class App:
             args = _inputs(fn)
             if set(args) != set(inputs):
                 raise TypeError(f"{name}: describe every argument, and only them: {sorted(set(args) ^ set(inputs))}")
+            if bad := [k for k, d in inputs.items() if not isinstance(d, str)]:
+                raise TypeError(f"{name}: the description of {', '.join(bad)} must be text. The type goes in the function: def f({bad[0]}: int)")
             if name in self.tools:
                 raise TypeError(f"{name}: two tools with this name")
             need = [k for k, p in args.items() if p.default is p.empty]
@@ -661,3 +663,51 @@ class Follow:
                 self.log(event="follow_notice_error", key=key, reason=type(e).__name__)
                 return False
             self._save(key, owner, lambda d, now: now["notices"].pop(0) and None)
+
+
+def _check(args: list) -> int:
+    """python grana_kit.py <plugin folder> [tool '{"json": 1}']...   loads the plugin and calls its tools in order, with empty data."""
+    import importlib.util
+    import tempfile
+    import traceback
+    os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="app-check-")      # never the person's data
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.argv = ["check"]
+    import grana_kit as kit      # the copy the plugin imports; this file is running as __main__
+    kit.say = lambda text, **k: print("say:", text) or {"id": "check"}
+    root, tools = Path(args[0]).expanduser().resolve(), {}
+
+    class Ctx:
+        def register_tool(self, name, handler=None, **k):
+            tools[name] = handler
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+    try:
+        spec = importlib.util.spec_from_file_location("app_check", root / "__init__.py", submodule_search_locations=[str(root)])
+        sys.modules["app_check"] = plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        plugin.register(Ctx())
+        block = re.search(r"(?m)^provides_tools:[ \t]*\n((?:[ \t]*-.*\n?)*)", (root / "plugin.yaml").read_text("utf-8"))
+        said = re.findall(r"-[ \t]*[\"']?([\w-]+)", block[1]) if block else []
+        if sorted(said) != sorted(tools):
+            print(f"FAILED: provides_tools in plugin.yaml has {sorted(said)}, the code has {sorted(tools)}")
+            return 1
+        print("loaded:", ", ".join(sorted(tools)))
+        for name, given in zip(args[1::2], args[2::2]):
+            print(f"{name}:", tools[name](json.loads(given)))
+    except Exception:
+        traceback.print_exc(file=sys.stdout)
+        print("FAILED")
+        return 1
+    missing = sorted(set(tools) - set(args[1::2]))
+    print("OK" + (f". Not called yet: {', '.join(missing)}" if missing else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or len(sys.argv) % 2:
+        sys.exit(_check.__doc__)
+    _rc = _check(sys.argv[1:])
+    sys.stdout.flush()
+    os._exit(_rc)      # threads of the app do not hold the check

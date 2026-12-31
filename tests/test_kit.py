@@ -104,6 +104,40 @@ ok("vazio da página chega vazio: quem decide é o app", c.r["echo"]({"text": ""
 ok("conta não conectada: a página sabe sem ler o código", c.r["offline"]({}) == {"connected": False, "error": {"code": "not_connected", "message": "Conecte a conta."}})
 ok("gancho recebe tudo", c.r["grana.card"]({"id": "a", "action": "yes"}) == {"card": {"id": "a", "action": "yes"}})
 ok("argumento sem descrição é recusado ao carregar", refused(lambda: app.tool("t_x", "x")(lambda a: a)) and refused(lambda: app.tool("t_x", "x", b="b")(lambda: 1)))
+ok("descrição que não é texto é recusada, e diz onde vai o tipo", refused(lambda: app.tool("t_y", "x", a=3)(lambda a: a)))
+import subprocess  # noqa: E402
+CHK = Path(HOME, "plugins", "minha-estante")
+CHK.mkdir()
+(CHK / "plugin.yaml").write_text("name: minha-estante\nprovides_tools:\n  - put\n  - ver\n")
+SRC = """import grana_kit
+app = grana_kit.app(__file__)
+S = grana_kit.Store(app.data / "x.json")
+@app.tool("put", "x", nome="n", nota="1 a 5")
+def put(nome, nota: int):
+    S.put(nome, nota)
+    return {"ok": True}
+@app.tool("ver", "x")
+def ver():
+    return S.read()
+register = app.register
+"""
+
+
+def check(src, *args):
+    (CHK / "__init__.py").write_text(src)
+    r = subprocess.run([sys.executable, K.__file__, str(CHK), *args], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+rc, out = check(SRC, "put", '{"nome": "a", "nota": 5}', "ver", "{}")
+ok("conferir na máquina: carrega e chama em ordem", rc == 0 and 'ver: {"a": 5}' in out and out.endswith("OK\n"), out)
+ok("e não toca nos dados da pessoa", not Path(HOME, "app-data", "minha-estante").exists())
+rc, out = check(SRC)
+ok("diz o que ainda não foi chamado", rc == 0 and "Not called yet: put, ver" in out, out)
+rc, out = check(SRC.replace("S.read()", "S.delete()"), "ver", "{}")
+ok("defeito aparece com a linha", rc == 1 and "AttributeError" in out and "FAILED" in out, out)
+rc, out = check(SRC.replace('app.tool("ver"', 'app.tool("outra"'))
+ok("plugin.yaml diferente do código é acusado", rc == 1 and "provides_tools" in out, out)
 ok("nome repetido é recusado", refused(lambda: app.tool("t_status", "x")(lambda: 1)) and refused(lambda: app.service("summary")(lambda: 1)))
 ok("fora do processo que fica de pé, nada começa", STARTED == [])
 sys.argv = ["hermes", "gateway"]
