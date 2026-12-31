@@ -76,13 +76,23 @@ A primeira linha é `<!-- gb:pagina -->`; `pecas=Select,Chip` acrescenta peças 
 - `desenhar(d)`: devolve HTML feito com `GB.ui` ou `GB.html`. Texto solto sai escapado, então dado de fora não vira código.
 - `acoes`: `{nome: (botao, k) => ...}`, o toque em `GB.ui.botao('Texto', 'nome', {k})`.
 - `reler`: segundos, ou função dos dados; só relê com a página na tela. `velho: false` apaga o que estava se a leitura falhar.
-- `depois(d, raiz)`, `antes(d)`, `contexto(d)`, `texto` e `largo`: ver o começo de `app/kit/pagina.js`, no Grana Bot.
-- Devolve `reler()`, `redesenhar()` e `dados`.
+- `depois(d, raiz)`: roda depois de cada desenho, para gráfico ou segunda leitura. `contexto(d)`: o que o bot sabe da tela; sem ele, os dados.
+- `antes(d)`: HTML que toma o lugar da página, ou `''`. Sem ele vale `GB.ui.parada(d)`: conta não conectada, `stop` e erro do app.
+- `texto`: frase embaixo do título. `largo: true`: até 1200 px, para tabela e gráfico.
+- Devolve `reler()`, `reler(true)` (redesenha mesmo sem mudança), `redesenhar()`, `mostrar(dados)` e `dados`.
 
-`GB.fazer(botao, nome, params)`: pede uma ação, trava o botão e escreve a recusa ao lado dele. Devolve `null` se não aconteceu.
+O serviço pode mandar o que dizer, sem código na página: `stop` (não há o que mostrar) e `notice` (faixa no topo, com `GB.ui.aviso(d.notice)`).
+Os dois são `{title, text, button, go, icon, tone}`; `go` é o destino do `GB.ir`, e sem ele o botão relê.
 
-`GB.ui`: `cartao`, `lista`, `fatos`, `grade`, `faixa`, `vazio`, `selo`, `dinheiro`, `nota`, `botao`, `acoes`, `mais`, `segmentos`, `campo`, `icone`,
-`folha` (janela) e `fecharFolha`. A ação `gb-fechar` fecha a janela.
+`GB.fazer(botao, nome, params, {indo})`: pede uma ação, trava o botão e escreve a recusa ao lado dele. Devolve `null` se não aconteceu. Depois de
+uma ação que muda dado, a página relê sozinha; com janela aberta, quando ela fecha. `GB.buscar(botao, nome, params)`: igual, para ler um serviço.
+
+`GB.ui`:
+- **Blocos:** `cartao`, `lista` (a linha pode abrir, com `dentro`), `fatos`, `grade`, `mais`, `vazio`, `faixa`, `aviso`, `nota`, `selo`, `dinheiro`, `icone`, `carregando`.
+- **Toque:** `botao`, `acoes`, `chip`, `fita` (linha de filtros), `segmentos`.
+- **Formulário:** `campo` (texto ou `opcoes`), `busca`, `escolhas` e `escolhido(nome)`, `codigo` (para copiar, com QR), `explicar(botao, texto)`.
+- **Janela:** `folha({titulo, texto, corpo, botoes, reler})` e `fecharFolha()`.
+- Toques prontos: `gb-fechar`, `gb-reler`, `gb-copiar` e `gb-ir` (com `k` = destino).
 
 ## O que o plugin registra
 Com `@app.tool`, `@app.service` e `register = app.register`, como no README, não é preciso chamar o Hermes direto. Por baixo é
