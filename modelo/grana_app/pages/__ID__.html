@@ -1,7 +1,7 @@
 <!-- gb:pagina -->
 <script>
 const {ui}=GB;
-const pag=GB.pagina({titulo:'__NOME__', fonte:'summary',
+GB.pagina({titulo:'__NOME__', fonte:'summary',
   desenhar:d=>[
     d.items.length?ui.lista({titulo:'Itens',itens:d.items.map(n=>({titulo:n,faz:'ver',k:n}))})
       :ui.vazio({titulo:'Nenhum item ainda',texto:'Peça na conversa e ele aparece aqui.'}),
@@ -9,5 +9,5 @@ const pag=GB.pagina({titulo:'__NOME__', fonte:'summary',
   acoes:{
     guardar:()=>GB.pedir('Guarda um item no __NOME__: '),
     ver:(b,k)=>ui.folha({titulo:k,texto:'Apagar tira o item desta lista.',botoes:[ui.botao('Voltar','gb-fechar',{tipo:'text'}),ui.botao('Apagar','apagar',{k,tipo:'danger'})]}),
-    apagar:async(b,k)=>{if(await GB.fazer(b,'remove',{name:k})){ui.fecharFolha(); pag.reler()}}}});
+    apagar:async(b,k)=>{if(await GB.fazer(b,'remove',{name:k})) ui.fecharFolha()}}});
 </script>
