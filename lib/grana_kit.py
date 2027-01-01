@@ -3,8 +3,9 @@
 post(route, body)   raw call to the router, as this machine
 account(name, ...)  read the person's Grana Smart account
 say(text, ...)      message in the chat, with an optional card; notify=True reaches the person
-app(__file__)       this app: its id, folders, answers, what its pages saved, and say() already signed. It also registers the
-                    plugin: @app.tool, @app.service, app.follow, and `register = app.register`
+app(__file__, plugin)  this app: its id, folders, answers, what its pages saved, and say() already signed. Tools are Hermes' own,
+                    @plugin.tool over @app.answers; @app.service, @app.confirm and app.follow are what Hermes does not have.
+                    Without plugin it still works for @app.tool and `register = app.register`, the form before hermes_sdk
 AppError            a refusal the person can read: raise it anywhere in a tool or service
 app.confirm         what only the person's tap may do: the card, its deadline, one single run, and "I don't know if it worked"
 keep_awake()        one heartbeat: the machine stays up for 1 min
@@ -19,6 +20,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import fcntl
+import functools
 import hashlib
 import hmac
 import inspect
@@ -92,7 +94,7 @@ class AppError(Exception):
     The code "not_connected" also adds connected: False, and GB.pagina offers to connect the account."""
 
     def __init__(self, code: str, message: str, **extra):
-        super().__init__(code)
+        super().__init__(message)
         self.code, self.message, self.extra = code, message, extra
 
     def view(self) -> dict:
@@ -225,7 +227,8 @@ class Confirm:
 class App:
     """The app a file belongs to. Nothing in the app repeats its own id: copying an app and renaming it is enough."""
 
-    def __init__(self, file):
+    def __init__(self, file, plugin=None):
+        """plugin: the hermes_sdk.Plugin of __init__.py. The tools are declared on it, with @plugin.tool; here goes what is Grana Bot's."""
         here = Path(file).resolve()
         self.root = next((p for p in here.parents if (p / "plugin.yaml").is_file()), here.parent)
         self.id = self._id()
@@ -234,6 +237,11 @@ class App:
         self.tools, self.services, self._start = {}, {}, []
         self.confirms, self.asked = {}, Store(self.data / "confirm.json")
         self._logger = logging.getLogger(f"grana_app.{self.id}")
+        self.plugin = plugin
+        if plugin is not None:
+            for x in self.skills():
+                plugin.skill(x["name"], x["path"].relative_to(self.root), x["description"])
+            plugin.setup(self._setup)
 
     # -- the plugin: what the bot and the pages can call. In __init__.py: `register = app.register` ----------
     def tool(self, name: str, description: str, /, *, emoji: str = "", rules: bool = False, **inputs):
@@ -255,12 +263,40 @@ class App:
             return fn
         return add
 
+    def answers(self, fn=None, /, *, rules: bool = False):
+        """Goes under @plugin.tool: an AppError becomes Hermes' ToolError, with its code. rules=True adds the text of the app's skills to
+        the answer: use it in the tool the bot calls first, because the model may never open the skill."""
+        def add(f):
+            @functools.wraps(f)
+            def call(*a, **k):
+                from hermes_sdk import ToolError
+                try:
+                    r = f(*a, **k)
+                except AppError as e:
+                    self.log(event="app_refused", code=e.code)
+                    plain = {x: v if v is None or isinstance(v, (str, int, float, bool)) else json.dumps(v, ensure_ascii=False, default=str)
+                             for x, v in e.extra.items() if x != "error"}
+                    return ToolError(e.message, {**plain, **({"connected": False} if e.code == "not_connected" else {}), "code": e.code})
+                if rules:
+                    r = {**(r if isinstance(r, dict) else {"result": r}), "rules": "\n\n".join(x["text"] for x in self.skills())}
+                return r
+            call.__signature__ = inspect.signature(f, eval_str=True)      # Hermes would look the annotations up in this module
+            return call
+        return add(fn) if fn else add
+
+    def _setup(self, ctx) -> None:
+        if in_gateway():
+            for fn in self._start:
+                fn()
+
     def service(self, name: str, /):
         """What a page calls with GB.servico or GB.acao (declare it in app.json), or a hook of the system (grana.card, grana.account...)."""
         def add(fn):
             if name in self.services:
                 raise TypeError(f"{name}: two services with this name")
             self.services[name] = fn
+            if self.plugin is not None:
+                self.plugin.rpc(name)(lambda ctx, params: self.run(fn, dict(params or {})))
             return fn
         return add
 
@@ -387,8 +423,8 @@ class App:
         return say(text, card={**card, "app": self.id} if card else None, cid=cid, notify=notify, app=self.id)
 
 
-def app(file) -> App:
-    return App(file)
+def app(file, plugin=None) -> App:
+    return App(file, plugin)
 
 
 def keep_awake() -> None:
@@ -665,6 +701,56 @@ class Follow:
             self._save(key, owner, lambda d, now: now["notices"].pop(0) and None)
 
 
+def offline(module):
+    """What a loaded plugin declares, callable without the engine: .tools {name: fn(inputs) -> text}, .schemas, .services, .skills."""
+    from types import SimpleNamespace
+    out = SimpleNamespace(tools={}, schemas={}, services={}, skills=[])
+    plugin = vars(module).get("plugin")
+    if plugin is None or not hasattr(plugin, "extensions"):      # register(ctx), the old form
+        class Ctx:
+            def register_tool(self, name, toolset="", schema=None, handler=None, **k):
+                out.tools[name], out.schemas[name] = handler, schema or {}
+
+            def register_rpc(self, name, handler):
+                out.services[name] = handler
+
+            def register_skill(self, name, *a, **k):
+                out.skills.append(name)
+
+            def get_config(self, key, default=None):
+                return default
+
+            def __getattr__(self, name):
+                return lambda *a, **k: None
+        module.register(Ctx())
+        return out
+    from hermes_sdk import ToolError
+    from hermes_sdk.commands import Rpc, RpcContext
+    from hermes_sdk.testing import FakeServices, TestHost
+    from hermes_sdk.tools import ArgumentError
+    fake = FakeServices()
+    host = TestHost(plugin, services=fake)
+
+    def tool(name):
+        def call(inputs, **_):
+            try:
+                r = host.call_tool(name, inputs)
+            except ArgumentError as e:
+                r = {"error": str(e), "error_type": "invalid_arguments"}
+            if isinstance(r, ToolError):
+                r = {"error": r.message, **r.details}
+            return r if isinstance(r, str) else json.dumps(r, ensure_ascii=False, allow_nan=False)
+        return call
+    for t in plugin.tools:
+        out.tools[t.name], out.schemas[t.name] = tool(t.name), t.schema
+    for x in plugin.extensions:
+        if isinstance(x, Rpc):
+            out.services[x.name] = lambda params=None, session_id=None, _x=x: _x.callback(RpcContext(session_id or "", fake.to_services()), params or {})
+        elif type(x).__name__ == "Skill":
+            out.skills.append(x.name)
+    return out
+
+
 def _check(args: list) -> int:
     """python grana_kit.py <plugin folder> [tool '{"json": 1}']...   loads the plugin and calls its tools in order, with empty data."""
     import importlib.util
@@ -676,19 +762,13 @@ def _check(args: list) -> int:
     sys.argv = ["check"]
     import grana_kit as kit      # the copy the plugin imports; this file is running as __main__
     kit.say = lambda text, **k: print("say:", text) or {"id": "check"}
-    root, tools = Path(args[0]).expanduser().resolve(), {}
-
-    class Ctx:
-        def register_tool(self, name, handler=None, **k):
-            tools[name] = handler
-
-        def __getattr__(self, name):
-            return lambda *a, **k: None
+    sys.path += ["/data/hermes", "/opt/hermes"]      # where hermes_sdk is, on the machine
+    root = Path(args[0]).expanduser().resolve()
     try:
         spec = importlib.util.spec_from_file_location("app_check", root / "__init__.py", submodule_search_locations=[str(root)])
         sys.modules["app_check"] = plugin = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(plugin)
-        plugin.register(Ctx())
+        tools = kit.offline(plugin).tools
         block = re.search(r"(?m)^provides_tools:[ \t]*\n((?:[ \t]*-.*\n?)*)", (root / "plugin.yaml").read_text("utf-8"))
         said = re.findall(r"-[ \t]*[\"']?([\w-]+)", block[1]) if block else []
         if sorted(said) != sorted(tools):

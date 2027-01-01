@@ -8,7 +8,7 @@ Estrutura, campos e código em inglês. O que a pessoa lê e as skills, em portu
 
 ```
 plugin.yaml        name, version, description, provides_tools, config_schema
-__init__.py        register(ctx): ferramentas, skills e, com ctx.register_rpc, o que a página e o sistema chamam
+__init__.py        plugin = Plugin(), do hermes_sdk: ferramentas, skills e o que a página e o sistema chamam
 skills/<nome>/SKILL.md
 grana_app/app.json, icon.svg, pages/*.html
 tests/
@@ -95,11 +95,11 @@ uma ação que muda dado, a página relê sozinha; com janela aberta, quando ela
 - Toques prontos: `gb-fechar`, `gb-reler`, `gb-copiar` e `gb-ir` (com `k` = destino).
 
 ## O que o plugin registra
-Com `@app.tool`, `@app.service` e `register = app.register`, como no README, não é preciso chamar o Hermes direto. Por baixo é
-`ctx.register_tool`, `ctx.register_rpc` e `ctx.register_skill`, que continuam valendo. `app.follow(arquivo, passo)` cria um `Follow` que se retoma
+As ferramentas usam `@plugin.tool`, do `hermes_sdk`, como no README. `grana_kit.app(__file__, plugin)` publica as skills da pasta, e
+`@app.service` registra com `plugin.rpc`. A forma antiga (`@app.tool` com `register = app.register`, ou `register(ctx)`) ainda carrega; não a use em app novo. `app.follow(arquivo, passo)` cria um `Follow` que se retoma
 sozinho, `app.on_start(f)` roda só no processo que fica de pé e `app.log(...)` escreve no log.
 
-É o mecanismo do próprio Hermes. A função recebe `(params, *, session_id, **kwargs)` e devolve um dict. O nome é livre, e a página só chama os
+A função de `@app.service` recebe os parâmetros pelo nome e devolve um dict. O nome é livre, e a página só chama os
 que estão em `services` ou `actions`. Os que começam com `grana.` são ganchos do sistema: quem chama é a área logada, nunca a página.
 - `grana.card`: recebe `{id, action}` do toque da pessoa e devolve `{card}`. Com `@app.confirm`, o kit já o registra e cuida de prazo, toque
   duplo e resultado incerto: prefira ele. Não registre os dois.

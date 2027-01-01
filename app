@@ -64,7 +64,8 @@ def arquivos_do_app(pasta: Path) -> list:
 
 
 def ambiente() -> dict:
-    return {**os.environ, "PYTHONPATH": str(SDK / "lib"), "PYTHONDONTWRITEBYTECODE": "1", "HERMES_HOME": tempfile.mkdtemp(prefix="app-")}
+    import motor
+    return {**os.environ, "PYTHONPATH": os.pathsep.join((str(SDK / "lib"), motor.folder())), "PYTHONDONTWRITEBYTECODE": "1", "HERMES_HOME": tempfile.mkdtemp(prefix="app-")}
 
 
 SONDA = """import json, sys, grana_test
@@ -118,7 +119,7 @@ def problemas(pasta: Path) -> list:
 def testar(pasta: Path) -> bool:
     bom, L = True, sorted((pasta / "tests").glob("test_*.py"))
     if not L:
-        so_paginas = not re.search(r"\bdef (?!register\b)|@app\.|register_(tool|rpc)", (pasta / "__init__.py").read_text("utf-8"))
+        so_paginas = not re.search(r"\bdef (?!register\b)|@app\.|@plugin\.|register_(tool|rpc)", (pasta / "__init__.py").read_text("utf-8"))
         print("- sem testes: o app só tem páginas" if so_paginas else "✗ nenhum teste em tests/test_*.py")
         return so_paginas
     for f in L:

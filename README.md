@@ -4,7 +4,7 @@ Tudo para criar um app do Grana Bot. Um app é um plugin do Hermes, em repositó
 
 ## Primeiro app
 
-Precisa de Python 3.12 e `pip install pyyaml`.
+Precisa de Python 3.12, git e `pip install pyyaml pydantic`. Na primeira vez, o comando baixa o `hermes_sdk` do repositório do Hermes, na versão das máquinas.
 
 ```
 git clone https://github.com/grana-capital/grana-bot-sdk
@@ -31,29 +31,35 @@ O app já nasce com uma ferramenta para o bot, uma página, um teste e o CI. Mud
 ## O plugin
 
 ```python
+from typing import Annotated
+
 import grana_kit
+from hermes_sdk import Plugin
+from pydantic import Field
 
-app = grana_kit.app(__file__)
+plugin = Plugin()
+app = grana_kit.app(__file__, plugin)
 
 
-@app.tool("bus_lines", "Achar linhas de ônibus.", text="ex.: 583 ou Leblon")
-def lines(text):
-    if not text.strip():
-        raise grana_kit.AppError("missing", "Diga a linha ou o terminal.")
+@plugin.tool
+@app.answers
+def bus_lines(text: Annotated[str, Field(description="ex.: 583 ou Leblon", min_length=1)]) -> dict:
+    """Achar linhas de ônibus."""
+    if text == "0":
+        raise grana_kit.AppError("not_found", "Não achei essa linha.")
     return {"lines": [...]}
 
 
 @app.service("summary")
 def summary():
     return {"saved": [...]}
-
-
-register = app.register
 ```
 
-- Argumento sem valor padrão é obrigatório. A anotação `int`, `float` ou `bool` vira o tipo; o resto é texto.
-- `AppError(código, mensagem)` é a recusa que a pessoa lê. Chega ao bot e à página como `{"error": {"code", "message"}}`.
-- `rules=True` manda as regras das skills junto da resposta. Use na ferramenta que o bot chama primeiro.
+- `@plugin.tool` é do Hermes ([guia](https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/sdk-guide)). O nome da função é o da ferramenta, e a docstring, a descrição.
+- Todo argumento tem tipo: `str`, `int`, `list[str]`, `dict[str, str]`... Sem valor padrão é obrigatório. Formato errado é recusado antes de a função rodar.
+- `@app.answers` vai embaixo de `@plugin.tool` e cuida do `AppError(código, mensagem)`, a recusa que a pessoa lê. O bot recebe
+  `{"error": mensagem, "code"}`; a página, `{"error": {"code", "message"}}`.
+- `@app.answers(rules=True)` manda as regras das skills junto da resposta. Use na ferramenta que o bot chama primeiro.
 
 ## O que só a pessoa confirma
 
@@ -70,8 +76,10 @@ def order(item, cents):
     return "Pedido feito."
 
 
-@app.tool("shop_order", "Preparar um pedido. A pessoa confirma no cartão.", item="o que pedir")
-def prepare(item):
+@plugin.tool
+@app.answers
+def shop_order(item: Annotated[str, Field(description="o que pedir")]) -> dict:
+    """Preparar um pedido. A pessoa confirma no cartão."""
     return order.ask("Confira o pedido.", item=item, cents=price(item))
 ```
 

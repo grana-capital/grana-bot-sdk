@@ -23,7 +23,7 @@ import grana_kit  # noqa: E402
 
 class Loaded:
     def __init__(self, root: Path):
-        self.root, self.tools, self.schemas, self.services, self.skills = root, {}, {}, {}, []
+        self.root = root
         self.said, self.passed, self.failed = [], 0, []
         grana_kit.say = self._say
         grana_kit.keep_awake = lambda: None
@@ -32,20 +32,8 @@ class Loaded:
         spec = importlib.util.spec_from_file_location(name, root / "__init__.py", submodule_search_locations=[str(root)])
         self.plugin = sys.modules[name] = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.plugin)
-        self.plugin.register(self)
-
-    # -- what the engine offers to register() -------------------------------------------------------------
-    def register_tool(self, name, toolset="", schema=None, handler=None, **k):
-        self.tools[name], self.schemas[name] = handler, schema or {}
-
-    def register_rpc(self, name, handler):
-        self.services[name] = handler
-
-    def register_skill(self, name, path, description=""):
-        self.skills.append(name)
-
-    def get_config(self, key, default=None):
-        return default
+        have = grana_kit.offline(self.plugin)
+        self.tools, self.schemas, self.services, self.skills = have.tools, have.schemas, have.services, have.skills
 
     # -- what a test uses ---------------------------------------------------------------------------------
     def _say(self, text, *, card=None, cid="", notify=False, app=""):
@@ -55,7 +43,7 @@ class Loaded:
     def tool(self, name, /, **inputs):
         r = self.tools[name](inputs, task_id="test")
         if not isinstance(r, str):
-            raise TypeError(f"{name}: a tool answers text (json.dumps); with @app.tool this is automatic")
+            raise TypeError(f"{name}: a tool answers text (json.dumps); with @plugin.tool this is automatic")
         return json.loads(r)
 
     def service(self, name, /, **params):

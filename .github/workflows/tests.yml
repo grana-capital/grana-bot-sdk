@@ -11,8 +11,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pyyaml
+      - run: pip install pyyaml pydantic
       - run: python tests/test_kit.py
       - run: python tests/test_formato.py
       - run: python tests/test_confirm.py
+      - run: python tests/test_plugin.py
       - run: python app novo meu-app "Meu App" && python app conferir grana-bot-app-meu-app
