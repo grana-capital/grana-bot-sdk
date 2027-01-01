@@ -180,7 +180,9 @@ def abrir(a: list):
     pasta, alvo = raiz(a), Path(BOT or "/nada") / "router" / "app_abrir.py"
     if not alvo.is_file():
         sai("defina GRANA_BOT=<pasta do Grana Bot> para abrir o app com a área logada de verdade")
-    os.execv(sys.executable, [sys.executable, str(alvo), str(pasta), porta])
+    import motor
+    caminho = os.pathsep.join(x for x in (os.environ.get("PYTHONPATH"), motor.folder()) if x)      # os apps importam o hermes_sdk
+    os.execve(sys.executable, [sys.executable, str(alvo), str(pasta), porta], {**os.environ, "PYTHONPATH": caminho})
 
 
 def publicar(pasta: Path):
