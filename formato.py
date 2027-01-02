@@ -108,19 +108,20 @@ LINHA_TIPOS = {"month": "mes", "year": "ano", "date": "data", "money": "reais", 
 METODOS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 
-def _oauth(j, exige) -> dict:
-    """grana_app/oauth.json -> {rotas, toque}, como o servidor usa. Rota de `confirm` só sai com o toque; o que não está no arquivo não sai."""
-    onde = "grana_app/oauth.json: "
+def _oauth(j, exige, onde: str = "grana_app/oauth.json: ", hosts=()) -> dict:
+    """As listas read, free e confirm -> {rotas, toque}, como o servidor usa. Rota de `confirm` só sai com o toque; o que não está no arquivo não sai.
+    Rota que começa com / é do primeiro endereço de `hosts`; a de outro traz o endereço inteiro."""
     exige(isinstance(j, dict) and not set(j) - {"read", "free", "confirm"} and all(isinstance(v, list) for v in j.values()),
           onde + "só tem as listas `read`, `free` e `confirm`")
 
     def rota(r):
-        exige(isinstance(r, str) and r.startswith("/") and not re.search(r"\.[*+]", r), f"{onde}rota {r!r}: começa com / e não usa .* nem .+")
+        h = next((h for h in hosts if isinstance(r, str) and r.startswith(h + "/")), "")
+        exige(isinstance(r, str) and r[len(h):].startswith("/") and not re.search(r"\.[*+]", r), f"{onde}rota {r!r}: começa com / e não usa .* nem .+")
         try:
             re.compile(r)
         except re.error as e:
             exige(False, f"{onde}rota {r!r}: {e}")
-        return r
+        return re.escape(h) + r[len(h):]
 
     def campo(c):   # path.<grupo> é o pedaço da rota
         exige(isinstance(c, str) and c, onde + "linha sem campo")
@@ -181,6 +182,87 @@ def ler_oauth(pasta: str, aid: str) -> dict:
         return {"rotas": [], "toque": []}
     with open(p, encoding="utf-8") as f:
         return _oauth(json.load(f), exige)
+
+
+# o vault do app: cada entrada é um login num serviço. O servidor guarda a credencial e faz as chamadas; o app nunca a lê
+RE_ENTRADA = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+RE_HOST = re.compile(r"^https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}$")
+RE_CABECALHO = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+RE_CAMINHO = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){0,4}$")
+SO_DO_SERVIDOR = {"host", "cookie", "authorization", "content-length", "transfer-encoding", "connection", "accept-encoding"}
+
+
+def _vault(L, exige, icones=None) -> list:
+    """grana_app/vault.json -> as entradas, como o servidor usa. icones: {nome: svg} de grana_app/icons/."""
+    onde = "grana_app/vault.json: "
+    exige(isinstance(L, list) and 0 < len(L) <= 10, onde + "é uma lista de 1 a 10 entradas")
+    out = []
+    for e in L:
+        k = e.get("key") if isinstance(e, dict) else None
+        exige(isinstance(k, str) and RE_ENTRADA.match(k) and k not in [x["chave"] for x in out], f"{onde}`key` {k!r}: minúsculas, números e -, sem repetir")
+        aqui = f"{onde}{k}: "
+        sobra = set(e) - {"key", "name", "icon", "hosts", "headers", "send", "login", "ended", "oauth", "read", "free", "confirm"}
+        exige(not sobra, f"{aqui}não conheço {', '.join(sorted(sobra))}")
+        hosts = e.get("hosts")
+        exige(isinstance(hosts, list) and 0 < len(hosts) <= 5 and all(isinstance(h, str) and RE_HOST.match(h) for h in hosts),
+              aqui + "`hosts` é uma lista de endereços como https://api.exemplo.com, sem caminho")
+        exige(isinstance(e.get("name", ""), str) and len(e.get("name", "")) <= 40, aqui + "`name` tem até 40 letras")
+        ic = e.get("icon", "")
+        exige(ic == "" or isinstance(ic, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", ic), aqui + "`icon` é o nome de um arquivo de grana_app/icons, sem .svg")
+        svg = ((icones or {}).get(ic) or "").strip()
+        exige(not ic or icones is None or len(svg) <= 4096 and RE_ICONE.match(svg), f"grana_app/icons/{ic}.svg: {ICONE}")
+        h = e.get("headers", {})
+        exige(isinstance(h, dict) and len(h) <= 10 and all(RE_CABECALHO.match(a) and a.lower() not in SO_DO_SERVIDOR and isinstance(v, str) and re.fullmatch(r"[ -~]{1,300}", v)
+                                                           for a, v in h.items()), aqui + "`headers` é {nome: texto}, sem os que são do servidor")
+        x = {"chave": k, "nome": e.get("name", ""), "icone": svg, "hosts": hosts, "cabecalhos": h,
+             **_oauth({c: e[c] for c in ("read", "free", "confirm") if c in e}, exige, aqui, hosts)}
+        exige(("login" in e) != ("oauth" in e), aqui + "precisa de `login` ou de `oauth`, um dos dois")
+        if "oauth" in e:
+            o = e["oauth"]
+            exige(isinstance(o, dict) and set(o) == {"authorize", "token", "revoke", "scope"} and isinstance(o["scope"], str)
+                  and all(isinstance(o[c], str) and RE_LINK.match(o[c]) for c in ("authorize", "token", "revoke")), aqui + "`oauth` tem authorize, token e revoke (endereços https) e scope")
+            exige(not {"send", "ended"} & set(e), aqui + "`send` e `ended` são de quem usa `login`")
+            x["oauth"] = {"autorizar": o["authorize"], "token": o["token"], "revogar": o["revoke"], "escopo": o["scope"]}
+        else:
+            g, s, fim = e["login"], e.get("send", {"header": "Authorization", "value": "Bearer {token}"}), e.get("ended", [401])
+            exige(isinstance(g, dict) and not set(g) - {"method", "path", "token", "claims", "returns"} and g.get("method", "POST") in ("POST", "PUT")
+                  and isinstance(g.get("path"), str) and re.fullmatch(r"/[A-Za-z0-9._~/-]{0,200}", g["path"]), aqui + "`login` precisa de `path`, a rota exata, e `method` é POST ou PUT")
+            exige(isinstance(g.get("token"), str) and RE_CAMINHO.match(g["token"]), aqui + "`login.token` diz onde o token vem na resposta, como token ou data.token")
+            exige(all(isinstance(g.get(c, []), list) and all(isinstance(n, str) and RE_CAMINHO.match(n) and "." not in n for n in g.get(c, [])) for c in ("claims", "returns")),
+                  aqui + "`login.claims` e `login.returns` são listas de nomes")
+            exige(g["token"] not in g.get("returns", []), aqui + "`login.returns` não devolve o token")
+            exige(isinstance(s, dict) and set(s) == {"header", "value"} and isinstance(s["header"], str) and RE_CABECALHO.match(s["header"]) and isinstance(s["value"], str)
+                  and s["value"].count("{token}") == 1 and re.fullmatch(r"[ -~]{7,100}", s["value"]), aqui + "`send` é {header, value}, com {token} no value")
+            exige(isinstance(fim, list) and fim and all(type(f) is int and 400 <= f < 500 or isinstance(f, str) and re.fullmatch(r"4\d\d empty", f) for f in fim),
+                  aqui + '`ended` são as respostas de acesso encerrado: 401 ou "403 empty"')
+            rota = [g.get("method", "POST"), g["path"]]
+            exige(not any(m == rota[0] and re.fullmatch(r, rota[1]) for m, r in x["rotas"]), aqui + "a rota de `login` não entra nas outras listas: a resposta dela traz o token")
+            x["login"] = {"metodo": rota[0], "rota": rota[1], "token": g["token"], "dados": g.get("claims", []), "devolve": g.get("returns", [])}
+            x["envio"], x["fim"] = [s["header"], s["value"]], [[int(str(f)[:3]), isinstance(f, str)] for f in fim]
+        out.append(x)
+    return out
+
+
+def _icones(arquivos: dict) -> dict:
+    return {n[len("grana_app/icons/"):-4]: t for n, t in arquivos.items() if n.startswith("grana_app/icons/") and n.endswith(".svg")}
+
+
+def ler_vault(pasta: str, aid: str) -> list:
+    """Só o grana_app/vault.json de um app. Sem o arquivo, nenhuma entrada."""
+    def exige(cond, msg):
+        if not cond:
+            raise ValueError(f"{aid}: {msg}")
+    base = os.path.join(pasta, aid, "grana_app")
+    if not os.path.isfile(os.path.join(base, "vault.json")):
+        return []
+    with open(os.path.join(base, "vault.json"), encoding="utf-8") as f:
+        L = json.load(f)
+    ic = {}
+    for n in os.listdir(os.path.join(base, "icons")) if os.path.isdir(os.path.join(base, "icons")) else []:
+        if n.endswith(".svg"):
+            with open(os.path.join(base, "icons", n), encoding="utf-8") as f:
+                ic[n[:-4]] = f.read()
+    return _vault(L, exige, ic)
 
 
 def carregar(pasta: str, aid: str) -> dict:
@@ -261,6 +343,9 @@ def montar(aid: str, arquivos: dict, binarios: dict) -> dict:
         m["conta"] = {"titulo": j["account"]["title"], "botao": j["account"]["button"]}
     if "grana_app/oauth.json" in arquivos:
         m["oauth"] = _oauth(json.loads(arquivos["grana_app/oauth.json"]), exige)
+    if "grana_app/vault.json" in arquivos:
+        exige("oauth" not in m, "use só grana_app/vault.json: o oauth.json é a forma antiga")
+        m["vault"] = _vault(json.loads(arquivos["grana_app/vault.json"]), exige, _icones(arquivos))
     # bibliotecas Python: quem instala é o Hermes, na máquina; aqui só a assinatura do que foi declarado
     pede = [_campo(y, c) for c in ("python_dependencies", "pip_dependencies")] + [arquivos.get("pyproject.toml", "")]
     m["bibliotecas"] = hashlib.sha256("\n".join(pede).encode()).hexdigest()[:16] if any(x not in ("", "[]") for x in pede) else ""

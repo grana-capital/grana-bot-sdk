@@ -8,6 +8,7 @@ app(__file__, plugin)  this app: its id, folders, answers, what its pages saved,
                     Without plugin it still works for @app.tool and `register = app.register`, the form before hermes_sdk
 AppError            a refusal the person can read: raise it anywhere in a tool or service
 app.confirm         what only the person's tap may do: the card, its deadline, one single run, and "I don't know if it worked"
+app.vault(key)      a login in another service: Grana Bot keeps the credential and makes the calls; the app never reads it
 keep_awake()        one heartbeat: the machine stays up for 1 min
 login_browser()     a browser of ours where the person signs in to a site
 person_browser()    the person's own Chrome, connected with the extension
@@ -330,6 +331,10 @@ class App:
         self.on_start(f.resume)
         return f
 
+    def vault(self, key: str = "") -> "Vault":
+        """An entry of grana_app/vault.json. Without key, the only one."""
+        return Vault(self, key)
+
     def on_start(self, fn):
         """Runs once, only in the process that stays up. Other processes load plugins too, and exit soon."""
         self._start.append(fn)
@@ -421,6 +426,87 @@ class App:
 
     def say(self, text: str, *, card: dict | None = None, cid: str = "", notify: bool = False) -> dict:
         return say(text, card={**card, "app": self.id} if card else None, cid=cid, notify=notify, app=self.id)
+
+
+class Login(dict):
+    """What came out of Vault.login: ok, status, claims, and data: the refusal of the service, or the fields of `returns`. Never the token."""
+
+    ok, status, claims, data = (property(lambda self, k=k: self[k]) for k in ("ok", "status", "claims", "data"))
+
+
+class Vault:
+    """A login in another service, declared in grana_app/vault.json. The credential stays in Grana Bot's server: there is no way to read it here.
+    The approved version of the file decides the addresses, the routes, and which of them wait for the person's tap."""
+
+    def __init__(self, app: App, key: str = ""):
+        try:
+            have = json.loads((app.root / "grana_app" / "vault.json").read_text("utf-8"))
+        except FileNotFoundError:
+            have = []
+        mine = [e for e in have if not key or e["key"] == key]
+        if len(mine) != 1:
+            raise ValueError(f"vault: {'say which entry' if have and not key else f'no entry {key!r} in grana_app/vault.json'}")
+        self.app, self.key = app, mine[0]["key"]
+        try:
+            title = json.loads((app.root / "grana_app" / "app.json").read_text("utf-8")).get("name") or app.id
+        except FileNotFoundError:
+            title = app.id
+        self.title, self.name = title, mine[0].get("name") or title
+
+    def _ask(self, **body) -> tuple[int, dict]:
+        try:
+            st, r = post("vault", {"app": self.app.id, "key": self.key, **body}, timeout=80)
+        except (OSError, ValueError):
+            raise self.unreachable() from None
+        r = r if isinstance(r, dict) else {}
+        if r.get("code") == "not_connected":
+            raise AppError("not_connected", f"A conta {self.name} não está conectada{', porque o acesso venceu' if r.get('ended') else ''}. Abra Apps → {self.title} e conecte.",
+                           ended=r.get("ended") is True)
+        if r.get("code") == "not_allowed":
+            raise AppError("not_allowed", f"Este app não faz isso na conta {self.name}.")
+        if r.get("code") == "needs_confirmation":
+            raise AppError("needs_confirmation", "Falta você confirmar na tela.")
+        if st != 200:
+            raise self.unreachable()
+        return st, r
+
+    def unreachable(self) -> AppError:
+        """No usable answer: a write may or may not have taken effect."""
+        return AppError("unreachable", f"Não consegui falar com a conta {self.name} agora. Tente de novo em instantes.")
+
+    def status(self) -> dict:
+        """{connected, ended}. ended: the service stopped accepting the access, or it expired."""
+        return self._ask(status=True)[1]
+
+    def login(self, body: dict) -> Login:
+        """Signs in with the route of `login`. When it works, the token goes to the vault and does not come here."""
+        r = self._ask(login=body)[1]
+        return Login(ok=r.get("ok") is True, status=r.get("http"), claims=r.get("claims") or {}, data=r.get("data"))
+
+    def call(self, method: str, path: str, body=None) -> tuple[int, object]:
+        """(status, JSON) of an allowed route, whatever the service answered. Never repeats a write."""
+        r = self._ask(method=method, path=path, **({} if body is None else {"body": body}))[1]
+        if not isinstance(r.get("http"), int):
+            raise self.unreachable()
+        return r["http"], r.get("data")
+
+    def _good(self, st: int, j):
+        if st == 429 or st >= 500:
+            raise self.unreachable()
+        if st >= 300:
+            raise AppError("refused", f"A conta {self.name} não aceitou esse pedido.", status=st)
+        return j
+
+    def get(self, path: str):
+        """The JSON, or an AppError."""
+        return self._good(*self.call("GET", path))
+
+    def post(self, path: str, body=None):
+        return self._good(*self.call("POST", path, body))
+
+    def forget(self) -> None:
+        """Deletes the credential, with its old versions."""
+        self._ask(forget=True)
 
 
 def app(file, plugin=None) -> App:

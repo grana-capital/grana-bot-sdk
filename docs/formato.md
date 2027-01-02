@@ -109,13 +109,46 @@ que estão em `services` ou `actions`. Os que começam com `grana.` são ganchos
     com `{fields: {key: valor}}` ou `{back: true}`; ele devolve `{ok: true}` ou `{error, field?}` (`field` marca o campo errado), e a tela lê `grana.account` de novo para o próximo passo.
     Os valores vão direto ao plugin, sem log, conversa nem banco. O app não os devolve nem os registra.
   - Sessão: em `app-data/<id>/account/`. Essa pasta sai sempre que o app é removido, mesmo se a pessoa mantém os outros dados.
-  - Serviço com tela "Autorizar" (OAuth 2): veja a seção seguinte. O app não registra `grana.account*`.
+  - A credencial fica no servidor, pelo vault: veja a seção seguinte. Com `oauth`, o app não registra `grana.account*`.
 - `grana.leave_warning` (com `"leave_warning": true` no `app.json`; não precisa ter conta): `{text}`, o que a pessoa perde se sair agora, ou
   `{}`. A tela lê na hora e mostra antes de remover e de desconectar. Deve sair do disco, sem depender do serviço de fora.
 - Cartão: `{id, title, highlight, rows: [[rótulo, valor]], note, notice, buttons: [{action, label, primary}], expires,
   state: ok | error, result}`.
 
-## Conta por OAuth: `grana_app/oauth.json`
+## Conta em outro serviço: `grana_app/vault.json`
+O servidor do Grana Bot guarda a credencial e faz as chamadas. O app entra, usa e apaga; não há como ler a credencial, nem ele nem o bot.
+O arquivo é uma lista, uma entrada por login:
+```json
+[{
+ "key": "loja", "name": "Loja", "icon": "loja",
+ "hosts": ["https://api.loja.com"],
+ "headers": {"User-Agent": "loja/1"},
+ "send": {"header": "Authorization", "value": "Bearer {token}"},
+ "login": {"method": "POST", "path": "/login", "token": "data.token", "claims": ["sub", "exp"], "returns": ["name"]},
+ "ended": [401],
+ "read": ["/balance"], "free": [["POST", "/search"]], "confirm": []
+}]
+```
+- `name` e `icon` (`grana_app/icons/<icon>.svg`) são o que a pessoa vê em Conexões. Sem eles, valem os do app.
+- `hosts`: os endereços deste login. Rota que começa com `/` é do primeiro; a de outro traz o endereço inteiro.
+- `login`: a rota que dá o token e onde ele vem na resposta. `claims`: campos do token (JWT) que o app recebe. `returns`: campos da resposta que
+  o app recebe. O token nunca vem.
+- `send`: como o token vai em cada chamada. Sem ele, `Authorization: Bearer {token}`.
+- `ended`: respostas que dizem que o acesso acabou, `401` ou `"403 empty"` (403 sem texto). Sem ele, `[401]`.
+- `oauth` no lugar de `login`: `{authorize, token, revoke, scope}`, para serviço com tela "Autorizar". A credencial é da Grana: fale com ela antes.
+- `read`, `free` e `confirm`: o que o app pode pedir, como na seção seguinte.
+
+```python
+SHOP = app.vault("loja")                 # com uma entrada só, app.vault()
+r = SHOP.login({"user": u, "pass": p})   # r.ok, r.claims, r.data; na recusa, r.status e r.data com a resposta do serviço
+SHOP.get("/balance")                     # o JSON, ou AppError: not_connected, not_allowed, needs_confirmation, refused, unreachable
+SHOP.call("POST", "/search", {...})      # (status, JSON), sem levantar pela resposta do serviço
+SHOP.status()                            # {connected, ended}
+SHOP.forget()                            # apaga a credencial
+```
+Nos testes, `grana_test.load(__file__, vault={"loja": endereço do serviço falso})`; em `tests/demo.py`, `VAULT = {"loja": endereço}`.
+
+## Conta por OAuth, forma antiga: `grana_app/oauth.json`
 A credencial e os endereços são da Grana e ficam no servidor: fale com ela antes de começar. O app diz o que pode pedir, e o que a pessoa confirma:
 ```json
 {

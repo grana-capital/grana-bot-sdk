@@ -1,4 +1,4 @@
-"""O formato de grana_app/oauth.json: python tests/test_formato.py"""
+"""O formato de grana_app/oauth.json e vault.json: python tests/test_formato.py"""
 import os
 import sys
 
@@ -50,4 +50,31 @@ for nome, j, diz in (
     ("leitura fora de read", {"read": ["/x"], "confirm": [C]}, "/bill"),
 ):
     ok(f"recusa e explica: {nome}", diz in erro(j))
+# ── grana_app/vault.json ──
+E = {"key": "loja", "name": "Loja", "icon": "loja", "hosts": ["https://api.loja.com", "https://m.loja.com"], "headers": {"User-Agent": "x/1"},
+     "send": {"header": "Authorization", "value": "{token}"}, "login": {"method": "POST", "path": "/entrar", "token": "data.token", "claims": ["jti", "exp"]},
+     "ended": [401, "403 empty"], "read": ["/saldo", "https://m.loja.com/perfil"], "free": [["POST", "/extrato"]]}
+SVG = {"loja": '<svg viewBox="0 0 24 24"><path d="M1 1"/></svg>'}
+v = F._vault([E, {"key": "ir", "hosts": ["https://a.com"], "read": ["/x"], "oauth": {"authorize": "https://a.com/a", "token": "https://a.com/t", "revoke": "https://a.com/r", "scope": "s"}}], exige, SVG)
+ok("duas entradas, cada uma com as suas rotas", [x["chave"] for x in v] == ["loja", "ir"] and v[1]["rotas"] == [["GET", "/x"]] and v[1]["oauth"]["escopo"] == "s")
+ok("rota de outro endereço só vale nele", v[0]["rotas"][1] == ["GET", "https://m\\.loja\\.com/perfil"])
+ok("login, envio, fim e ícone traduzidos", v[0]["login"]["token"] == "data.token" and v[0]["envio"] == ["Authorization", "{token}"] and v[0]["fim"] == [[401, False], [403, True]] and v[0]["icone"] == SVG["loja"])
+
+
+def erro_v(**k):
+    try:
+        F._vault([{**{a: b for a, b in E.items() if k.get(a, 1) is not None}, **{a: b for a, b in k.items() if b is not None}}], exige, SVG)
+    except ValueError as e:
+        return str(e)
+    return ""
+
+
+for nome, k, diz in (
+    ("chave repetida ou torta", {"key": "A b"}, "key"), ("endereço sem https", {"hosts": ["http://a.com"]}, "hosts"), ("endereço com caminho", {"hosts": ["https://a.com/x"]}, "hosts"),
+    ("endereço que é IP", {"hosts": ["https://10.0.0.1"]}, "hosts"), ("cabeçalho do servidor", {"headers": {"Authorization": "x"}}, "headers"),
+    ("envio sem token", {"send": {"header": "A", "value": "nenhum aqui"}}, "send"), ("sem login nem oauth", {"login": None}, "oauth"),
+    ("login devolvendo o token", {"login": {"path": "/e", "token": "t", "returns": ["t"]}}, "returns"), ("rota de login liberada", {"free": [["POST", "/entrar"]]}, "traz o token"),
+    ("rota aberta demais", {"read": ["/.*"]}, "não usa"), ("rota de endereço não declarado", {"read": ["https://outro.com/x"]}, "começa com /"),
+    ("ícone que não existe", {"icon": "banco"}, "icons/banco"), ("campo com erro de digitação", {"hostz": []}, "hostz"), ("fim que não é erro", {"ended": [200]}, "ended")):
+    ok(f"vault recusa e explica: {nome}", diz in erro_v(**k))
 print(f"TUDO OK ({N})")
