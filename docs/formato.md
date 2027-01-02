@@ -152,7 +152,7 @@ Já está na máquina: não copie para o repositório do app. Vale no plugin, em
   mande esse `cid` depois para trocar o mesmo cartão no lugar. Com `notify=True`, alcança a pessoa fora da conversa, no
   canal que ela escolheu, e devolve também `notified`: `sent`, `held` (recebeu um botão que abre a mensagem), `failed` ou `chat` (só no app). Levanta `RuntimeError` se a conversa não aceitou.
 - `account(nome, params)`: a conta do Grana Smart, com os mesmos nomes e formato de `GB.dados('grana.<nome>')`.
-- `Follow(path, step, say=APP.say)`: acompanha algo até o fim (corrida, entrega). `step(job, say)` olha uma vez e devolve os segundos até a próxima, ou
+- `Follow(path, step, say=APP.say)`: acompanha algo até o fim (corrida, entrega). Com `awake=segundos`, a máquina só fica ligada por esse tempo; depois ele olha quando ela estiver acordada, até `limit`. `step(job, say)` olha uma vez e devolve os segundos até a próxima, ou
   `None` no fim. Sobrevive a reinício, não duplica aviso, tenta de novo o que não saiu e segura a máquina ligada. `start(chave, **job)`,
   `stop(chave)`, `update(chave, ...)` e `jobs()`. No `register()`: `if grana_kit.in_gateway(): FOLLOW.resume()`.
 - `keep_awake()`: segura a máquina ligada por 1 min; repita a cada ~20 s enquanto o trabalho durar.

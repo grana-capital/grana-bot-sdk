@@ -572,13 +572,15 @@ class Follow:
 
     step(job, say) looks once and returns the seconds until the next look, or None when it is over. `job` is a dict kept on disk:
     what step changes is saved. say(text) queues a notice, saved together with those changes and sent in order; what fails to send
-    is tried again. An error in step is logged and step runs again. The machine stays up while there is a job.
+    is tried again. An error in step is logged and step runs again. The machine stays up while there is a job or, with awake=seconds,
+    only that long from the start: after it the machine may sleep, and the looks go on whenever it is up, until `limit`.
     One thread per job: a new copy of the plugin takes the jobs over, and the old one leaves without saving or sending."""
 
     RETRY, SEND_FOR, BEAT = 60, 600, 20
 
-    def __init__(self, path: Path, step, *, limit: float = 6 * 3600, log=None, say=None):
+    def __init__(self, path: Path, step, *, limit: float = 6 * 3600, awake: float | None = None, log=None, say=None):
         self.store, self.step, self.limit, self.log = Store(path), step, limit, log or (lambda **k: None)
+        self.awake = limit if awake is None else awake
         self.say = say or globals()["say"]     # APP.say signs the notices with the app
         self._changed = threading.Condition()
 
@@ -630,9 +632,10 @@ class Follow:
 
     def _loop(self, key: str, owner: str) -> None:
         end = threading.Event()
+        since = (self._mine(key, owner) or {}).get("started", 0)
 
         def beat():
-            while not end.is_set():
+            while not end.is_set() and (self.awake >= self.limit or time.time() - since < self.awake):
                 with contextlib.suppress(OSError):
                     keep_awake()
                 end.wait(self.BEAT)
